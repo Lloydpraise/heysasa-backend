@@ -8,8 +8,12 @@
 //   - a hard hourly ceiling per WhatsApp number (account; per business for rows without one)
 //   - rows of an account go out on the account's instance (accounts.instance_name), only while it is connected and
 //     allowed to operate (account_can_operate); rows without an account use the business's connected session
-// Each message is claimed before it is sent and is never retried: the brain is waiting for the answer and tells
-// the AI honestly whether the customer saw it.
+// Each message is claimed before it is sent. The AI writes it once (OpenAI is never asked again because WhatsApp
+// failed); only the SEND is retried, and only when the message cannot have reached the customer (Evolution answered
+// 5xx, or the connection was not there): up to SEND_TRIES in all, a few seconds apart, inside the brain's wait.
+// A timeout is never retried (it may have gone out, and a double message is worse), nor is a WhatsApp rate limit
+// (retrying that is how numbers get banned). When a number keeps failing, its lane stops knocking for LANE_PAUSE_MS,
+// and the owner gets one alert per incident (chatAiAlerts.js), not one per message.
 //
 // How a pass works: the queued messages are grouped by business, and each business is its own lane. Lanes run side by
 // side, so one business sleeping between messages never holds up another. Inside a lane the messages go out in the order
@@ -22,6 +26,8 @@ import { accountSendState } from '../lib/accounts.js'
 import { resolveSendTarget } from '../lib/sendTarget.js'
 import { sendContentViaEvolution } from './evolutionSender.js'
 import { log } from '../lib/log.js'
+import { classifyFailure } from '../lib/sendFailures.js'
+import { noteChatAiDeliveryFailure } from './chatAiAlerts.js'
 import {
   CHAT_AI_MIN_GAP_MS, CHAT_AI_GAP_JITTER_MS, CHAT_AI_SAME_CHAT_GAP_MS, CHAT_AI_SAME_CHAT_JITTER_MS,
   CHAT_AI_HOURLY_CEILING, CHAT_AI_STALE_CLAIM_MS, CHAT_AI_STALE_SWEEP_MS,
@@ -29,6 +35,13 @@ import {
 
 const BATCH = 30
 const HOUR_MS = 60 * 60_000
+export const SEND_TRIES = 5
+const SEND_RETRY_GAPS_MS = [2000, 4000, 8000, 15000]
+const RETRYABLE = new Set(['server_error', 'instance_down'])
+const LANE_PAUSE_MS = 60_000
+// Failures about the number or the connection, not about one message: they pause the lane and open an owner incident.
+const CONNECTION_TROUBLE = new Set(['instance_down', 'server_error', 'auth_error', 'rate_limited', 'timeout'])
+const lanePausedUntil = new Map()   // lane key -> ms; set when a number's sends keep failing
 
 const lastSent = new Map()        // lane key -> { at: ms, conversationId }
 const hourCache = new Map()       // lane key -> { count, at }
@@ -65,6 +78,7 @@ async function sentInLastHour(s, item, now) {
 export function resetChatAiLaneState() {
   lastSent.clear()
   hourCache.clear()
+  lanePausedUntil.clear()
   activeLanes.clear()
   lastSweepAt = 0
 }
@@ -76,7 +90,8 @@ export async function processChatAiOutbox(deps = {}) {
   const clock = deps.now ?? Date.now
   const rand = deps.rand ?? Math.random
   const sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
-  const result = { sent: 0, failed: 0 }
+  const result = { sent: 0, failed: 0, sendCalls: 0 }
+  const alert = deps.alert ?? noteChatAiDeliveryFailure
 
   // A message stuck in "sending" (the process died mid-send) is failed, not re-sent: we cannot know whether the
   // customer got it, and the AI has stopped waiting. The sweep runs only on startup/reconnect or an outbox insert.
@@ -98,8 +113,10 @@ export async function processChatAiOutbox(deps = {}) {
   }
 
   const fail = async (item, reason, extra = {}) => {
-    await s.from('chat_ai_outbox').update({ status: 'failed', error: reason, attempts: (item.attempts ?? 0) + 1 }).eq('id', item.id).in('status', ['queued', 'sending'])
+    await s.from('chat_ai_outbox').update({ status: 'failed', error: reason, attempts: extra.tries ?? (item.attempts ?? 0) + 1 }).eq('id', item.id).in('status', ['queued', 'sending'])
     result.failed++
+    // Only delivery trouble the owner should hear about (connection, WhatsApp limits) opens an incident.
+    if (extra.alert) { try { alert(item, reason) } catch { /* an alert must never break the lane */ } }
     log('warn', 'sender', 'chat_ai.send_failed', `Chat AI message not sent: ${reason}`, { business_id: item.business_id, contact_id: item.contact_id, entity_id: item.id, details: { reason, ...extra } })
   }
 
@@ -118,8 +135,11 @@ export async function processChatAiOutbox(deps = {}) {
         }
         const now = clock()
 
+        // This number just failed several sends in a row: fail fast instead of knocking on it again for every reply.
+        if ((lanePausedUntil.get(laneOf(item)) ?? 0) > now) { await fail(item, 'whatsapp_unavailable'); continue }
+
         if ((await sentInLastHour(s, item, now)) >= CHAT_AI_HOURLY_CEILING) {
-          await fail(item, 'chat_ai_hourly_limit')
+          await fail(item, 'chat_ai_hourly_limit', { alert: true })
           continue
         }
 
@@ -132,7 +152,7 @@ export async function processChatAiOutbox(deps = {}) {
         let instance = null
         if (item.account_id) {
           const route = await accountSendState(s, item.account_id)
-          if (!route.ok) { await fail(item, route.reason === 'account_suspended' ? 'account_suspended' : 'whatsapp_not_connected'); continue }
+          if (!route.ok) { await fail(item, route.reason === 'account_suspended' ? 'account_suspended' : 'whatsapp_not_connected', { alert: route.reason !== 'account_suspended' }); continue }
           instance = route.instance
         } else {
           const { data: sessions } = await s.from('whatsapp_sessions')
@@ -140,7 +160,7 @@ export async function processChatAiOutbox(deps = {}) {
             .order('updated_at', { ascending: false }).limit(1)
           instance = sessions?.[0]?.instance_name
         }
-        if (!instance) { await fail(item, 'whatsapp_not_connected'); continue }
+        if (!instance) { await fail(item, 'whatsapp_not_connected', { alert: true }); continue }
 
         const { data: claimed } = await s.from('chat_ai_outbox')
           .update({ status: 'sending', claimed_at: new Date(clock()).toISOString() })
@@ -155,8 +175,24 @@ export async function processChatAiOutbox(deps = {}) {
         content.delay = typingDelayMs(text, rand)
 
         const startedAt = clock()
-        const sent = await send(instance, target.number, content, contact.country_code)
-        if (!sent?.ok) { await fail(item, String(sent?.error ?? 'send_failed').slice(0, 300), { instance }); continue }
+        let sent = null
+        let tries = 0
+        for (;;) {
+          tries++
+          result.sendCalls++
+          sent = await send(instance, target.number, content, contact.country_code)
+          if (sent?.ok || tries >= SEND_TRIES) break
+          if (!RETRYABLE.has(classifyFailure(sent?.error))) break
+          await sleep(SEND_RETRY_GAPS_MS[tries - 1] ?? 15000)
+        }
+        if (!sent?.ok) {
+          const error = String(sent?.error ?? 'send_failed').slice(0, 300)
+          const failureClass = classifyFailure(error)
+          const connection = CONNECTION_TROUBLE.has(failureClass)
+          if (connection) lanePausedUntil.set(laneOf(item), clock() + LANE_PAUSE_MS)
+          await fail(item, error, { instance, tries: (item.attempts ?? 0) + tries, failureClass, alert: connection })
+          continue
+        }
 
         const sentAt = new Date(clock()).toISOString()
         lastSent.set(laneOf(item), { at: clock(), conversationId: item.conversation_id })
@@ -166,7 +202,7 @@ export async function processChatAiOutbox(deps = {}) {
         // Both writes happen together: the brain is waiting on the first one, and the second does not depend on it.
         // The message is saved under its own agent_role so the owner-took-over check and the dashboards can tell it apart
         // from the owner's own messages and from follow-ups. The webhook echo of this message keeps that label.
-        const markSent = s.from('chat_ai_outbox').update({ status: 'sent', sent_at: sentAt, whatsapp_message_id: sent.messageId ?? null, attempts: (item.attempts ?? 0) + 1 }).eq('id', item.id)
+        const markSent = s.from('chat_ai_outbox').update({ status: 'sent', sent_at: sentAt, whatsapp_message_id: sent.messageId ?? null, attempts: (item.attempts ?? 0) + tries }).eq('id', item.id)
         const saveMessage = sent.messageId
           ? (async () => {
               const { error: messageError } = await s.from('messages').upsert({

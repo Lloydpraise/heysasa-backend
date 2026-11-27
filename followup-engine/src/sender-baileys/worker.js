@@ -425,6 +425,15 @@ export async function buildLanes(db, sessionRows) {
   return { lanes: [...lanes, ...legacy.values()], held }
 }
 
+// A lane that has to wait (send gap, cool-down, daily cap, quiet hours) is not re-read on every pass.
+// Without this, every wake-up of ANY number re-read EVERY number's business row, caps and counters: with 50 numbers
+// that was ~550k Supabase requests a day (two thirds of them for lanes that could not send anyway), the same volume that
+// nearly got the project locked on the free tier in October. A rest is never longer than LANE_REST_MAX_MS, so a
+// changed setting (a higher cap, new hours) is picked up within a few minutes.
+const LANE_REST_MAX_MS = 5 * 60_000
+const LANE_IDLE_REST_MS = 60_000
+const laneRest = new Map()   // lane key -> ms
+
 export async function processBaileysBatch() {
   await healDemotedSessions(supabase).catch(() => {})
 
@@ -462,8 +471,16 @@ export async function processBaileysBatch() {
 
   let dispatched = 0
   for (const lane of shuffle(lanes)) {
+    const restUntil = laneRest.get(lane.key) ?? 0
+    if (restUntil > Date.now()) { ctx.wake(restUntil); continue }
+    laneRest.delete(lane.key)
+    let laneWake = null
+    const laneCtx = { ...ctx, wake(at) { if (Number.isFinite(at) && (laneWake === null || at < laneWake)) laneWake = at; ctx.wake(at) } }
     try {
-      dispatched += await processLane(lane, ctx)
+      const sent = await processLane(lane, laneCtx)
+      dispatched += sent
+      if (laneCtx.retry) ctx.retry = true
+      if (!sent && !laneCtx.retry) laneRest.set(lane.key, Math.min(laneWake ?? Date.now() + LANE_IDLE_REST_MS, Date.now() + LANE_REST_MAX_MS))
     } catch (e) {
       log('error', 'sender', 'sender.business_pass_failed', `Sender pass failed for ${lane.businessId}${lane.accountId ? ` (account ${lane.accountId})` : ''}: ${e.message}`, { business_id: lane.businessId, details: { accountId: lane.accountId, error: { name: e.name, message: e.message } } })
       ctx.retry = true
@@ -476,5 +493,6 @@ export async function processBaileysBatch() {
 
 export function _resetSenderForTests() {
   claimedAtSupported = true
+  laneRest.clear()
   lastHoldLog.clear()
 }
