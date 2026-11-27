@@ -1,3 +1,4 @@
+import { invalidate } from '../lib/cache.js'
 import { processBaileysBatch, recoverStaleClaims, invalidateSessionsCache } from './worker.js'
 import { processChatAiOutbox } from './chatAiOutbox.js'
 import { processEventBatch } from './eventSender.js'
@@ -267,7 +268,12 @@ const senderChannel = supabase
   .on('postgres_changes', { event: '*', schema: 'public', table: 'follow_up_queue' }, () => wakeSenderFromEvent('queue', SENDER_QUEUE_GAP_MS))
   .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_sessions' }, () => { invalidateSessionsCache(); wakeSenderFromEvent('sessions', SENDER_OTHER_GAP_MS) })
   .on('postgres_changes', { event: '*', schema: 'public', table: 'campaigns' }, () => wakeSenderFromEvent('campaigns', SENDER_OTHER_GAP_MS))
-  .on('postgres_changes', { event: '*', schema: 'public', table: 'businesses' }, () => wakeSenderFromEvent('businesses', SENDER_OTHER_GAP_MS))
+  .on('postgres_changes', { event: '*', schema: 'public', table: 'businesses' }, (payload) => {
+    // A settings change (cap, hours, switches) is seen at once, not after the 30 s settings cache.
+    const id = payload?.new?.business_id ?? payload?.old?.business_id
+    invalidate(supabase, id ? `biz:${id}` : 'biz:')
+    wakeSenderFromEvent('businesses', SENDER_OTHER_GAP_MS)
+  })
   .on('postgres_changes', { event: '*', schema: 'public', table: 'contacts' }, () => { void onContactEvent() })
   .subscribe((status, error) => {
     if (status === 'SUBSCRIBED') {

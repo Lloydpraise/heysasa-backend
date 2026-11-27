@@ -1,5 +1,6 @@
 import { DEFAULT_MIN_CHARGE, DEFAULT_MAX_CHARGE } from '../config.js'
 import { getBillingConfig, getStageWeight } from './db.js'
+import { cached, invalidate, peek } from './cache.js'
 
 // HeySasa's own business (business_type = 'heysasa') sends the waitlist
 // messages. It must never be charged, never be blocked for "no balance", and
@@ -21,7 +22,12 @@ async function isFreeBusiness(s, businessId) {
 // Both are single atomic SQL functions, so every process bills identically.
 // The main backend has the same AI wrapper in src/services/aiBilling.js.
 
+// Prices are edited by hand in the admin settings: cached 5 minutes.
+const PRICE_TTL_MS = 5 * 60_000
 export async function getSendPriceKes(s) {
+  return cached(s, 'price:send_price_kes', PRICE_TTL_MS, () => loadSendPriceKes(s))
+}
+async function loadSendPriceKes(s) {
   try {
     const { data } = await s.from('billing_prices').select('value').eq('key', 'send_price_kes').single()
     return data ? Number(data.value) : 0.5
@@ -29,6 +35,9 @@ export async function getSendPriceKes(s) {
 }
 
 export async function getUsdKesRate(s) {
+  return cached(s, 'price:usd_kes_rate', PRICE_TTL_MS, () => loadUsdKesRate(s))
+}
+async function loadUsdKesRate(s) {
   try {
     const { data } = await s.from('billing_prices').select('value').eq('key', 'usd_kes_rate').single()
     const v = data ? Number(data.value) : 0
@@ -61,16 +70,31 @@ export async function walletBalance(s, businessId, accountId = null) {
 }
 
 // Can this business (or account, on separate billing) pay for one more send?
+// The balance only goes down between top-ups, and bill_send is the real (atomic) charge. So a wallet that had well
+// over COMFORT_SENDS sends' worth of credit a few seconds ago is not re-read for every message; a low wallet always is.
+const BALANCE_TTL_MS = 30_000
+const COMFORT_SENDS = 50
 export async function checkSendBalance(s, businessId, accountId = null) {
   if (await isFreeBusiness(s, businessId)) return true
-  const [balance, price, rate] = await Promise.all([walletBalance(s, businessId, accountId), getSendPriceKes(s), getUsdKesRate(s)])
-  return balance !== null && balance >= price / rate
+  const [price, rate] = await Promise.all([getSendPriceKes(s), getUsdKesRate(s)])
+  const perSend = price / rate
+  const balance = await comfortableBalance(s, businessId, accountId, perSend * COMFORT_SENDS)
+  return balance !== null && balance >= perSend
+}
+
+async function comfortableBalance(s, businessId, accountId, comfort) {
+  const key = `bal:${businessId}|${accountId ?? '-'}`
+  const hit = peek(s, key)
+  if (hit && !hit.pending && Date.now() - hit.at < BALANCE_TTL_MS && hit.value !== null && hit.value >= comfort) return hit.value
+  invalidate(s, key)   // low, stale or unknown: read it live (and keep that reading for the next caller)
+  return cached(s, key, BALANCE_TTL_MS, () => walletBalance(s, businessId, accountId))
 }
 
 // Can this business (or account) pay for AI? Any positive balance; the exact cost is only known after the call.
 export async function checkAiBalance(s, businessId, accountId = null) {
   if (await isFreeBusiness(s, businessId)) return true
-  const balance = await walletBalance(s, businessId, accountId)
+  // Any positive balance pays for AI: a wallet with comfortably more than that a few seconds ago is not re-read.
+  const balance = await comfortableBalance(s, businessId, accountId, 1)
   return balance !== null && balance > 0
 }
 
@@ -125,9 +149,11 @@ export async function flagInsufficientFunds(s, businessId, accountId = null) {
     const { data } = await s.from('accounts').select('settings').eq('id', accountId).maybeSingle()
     const settings = data?.settings && typeof data.settings === 'object' ? data.settings : {}
     await s.from('accounts').update({ settings: { ...settings, followup_ai_enabled: false } }).eq('id', accountId)
+    invalidate(s, `biz:${businessId}`)
     return
   }
   await s.from('businesses').update({ followup_ai_enabled: false }).eq('business_id', businessId)
+  invalidate(s, `biz:${businessId}`)
 }
 
 export async function chargeLeadStageChange(s, businessId, contactId, fromStage, toStage, businessType, accountId = null) {

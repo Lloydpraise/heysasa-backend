@@ -1,4 +1,5 @@
 import { billSend } from '../lib/billing.js'
+import { invalidate } from '../lib/cache.js'
 import { decideRetry } from '../lib/sendFailures.js'
 import { log } from '../lib/log.js'
 import { advanceAiEnrollment } from '../followupAi/advance.js'
@@ -84,9 +85,10 @@ export async function recordSuccessfulSend(supabase, { item, contact, business, 
       daily_followup_count: (contact.daily_followup_count ?? 0) + 1
     }).eq('id', item.contact_id),
     // Update business total sent
+    // (the cached settings row carries this counter, so it is dropped below and read fresh for the next send)
     supabase.from('businesses').update({
       followup_total_sent: (business.followup_total_sent ?? 0) + 1
-    }).eq('business_id', item.business_id),
+    }).eq('business_id', item.business_id).then((r) => { invalidate(supabase, `biz:${item.business_id}`); return r }),
     // Deduct message cost
     billSend(supabase, item.business_id, { reason: `followup_step_${item.sequence_step}`, runner: item.campaign_id ? 'campaign_send' : 'followup_send', accountId }),
     // Daily capacity counter — v_campaign_summary and the dashboard's
@@ -167,11 +169,19 @@ export async function recordSuccessfulSend(supabase, { item, contact, business, 
   const tierCap = newTotal >= tier3 ? 100 : newTotal >= tier2 ? 80 : null
   if (tierCap !== null && tierCap > business.followup_daily_cap) {
     await supabase.from('businesses').update({ followup_daily_cap: tierCap }).eq('business_id', item.business_id)
+    invalidate(supabase, `biz:${item.business_id}`)
     log('info', 'sender', 'sender.daily_cap_upgraded', `Daily cap upgraded to ${tierCap} for ${item.business_id}`, {
       business_id: item.business_id, details: { newCap: tierCap, lifetimeSends: newTotal }
     })
   }
 
+  await advanceCampaignEnrollment(supabase, item, { contact, business })
+}
+
+// Moves a campaign enrolment past the step that was just sent (or completes it). Also used by the campaign scheduler to
+// repair an enrolment whose send went out but whose bookkeeping was cut off by a crash (it would otherwise stay on that
+// step forever: never sent again, but never finished either).
+export async function advanceCampaignEnrollment(supabase, item, { contact = null, business = null } = {}) {
   // Campaign step advancement — separate from follow_up_count/sequence_step
   // above, and deliberately lives here rather than in reconciliation.js:
   // only the sender knows the send genuinely happened, and campaigns track

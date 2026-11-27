@@ -35,8 +35,15 @@ const EVO = process.env.EVOLUTION_URL
 const getJson = async (url) => (await fetch(url)).json()
 
 // Start the simulation on a Monday 08:00 Nairobi (05:00 UTC), when businesses are awake.
+// --resume: carry on with the data already in the database (after a crash test killed the previous run).
+const RESUME = arg('resume', 'no') === 'yes'
 const start = Date.UTC(2026, 10, 30, 5, 0, 0)
 clock.setTo(start)
+if (RESUME) {
+  const { rows: [r] } = await db.query(`select max(greatest(processed_at, claimed_at)) t from follow_up_queue`)
+  // the crashed process's virtual clock is lost: carry on a little after its last recorded action
+  if (r?.t) clock.setTo(new Date(r.t).getTime() + 60_000)
+}
 
 // Fake OpenAI: nothing leaves this machine. Counts every call the engine makes, by outcome.
 const openai = { calls: 0, failed: 0, ok: 0, byHour: {} }
@@ -54,10 +61,10 @@ globalThis.fetch = async (url, init) => {
   return new Response(JSON.stringify({ choices: [{ message: { content: 'Hi, just checking in about the lash kit you asked about. Still interested?' } }], usage: { prompt_tokens: 900, completion_tokens: 40 } }), { status: 200, headers: { 'content-type': 'application/json' } })
 }
 
-await resetData()
-await fetch(`${EMU}/__reset`); await fetch(`${EVO}/__reset`)
+if (!RESUME) { await resetData(); await fetch(`${EVO}/__reset`) }
+await fetch(`${EMU}/__reset`)
 const businesses = []
-for (let i = 1; i <= BUSINESSES; i++) {
+for (let i = 1; i <= (RESUME ? 0 : BUSINESSES); i++) {
   const b = await seedBusiness(i, { contacts: CONTACTS, dailyCap: CAP, established: ESTABLISHED, now: start })
   b.campaignId = await seedCampaign(b, { kind: KIND, steps: STEPS })
   if (AI_REWRITE) await db.query(`update campaigns set ai_rewrite_enabled = true where id = $1`, [b.campaignId])
@@ -72,11 +79,11 @@ const { processBaileysBatch, recoverStaleClaims } = await import('../followup-en
 
 const timings = { campaignScheduler: [], scheduler: [], senderPass: [] }
 const time = async (bucket, fn) => { const t = clock.realNow(); const r = await fn(); timings[bucket].push(clock.realNow() - t); return r }
-const end = start + DAYS * 86_400_000
+const end = clock.now() + DAYS * 86_400_000
 let nextSeedAt = clock.now()
 let nextDueAt = clock.now()
 let passes = 0
-let lastReport = start
+let lastReport = clock.now()
 const daily = []
 
 async function snapshot() {

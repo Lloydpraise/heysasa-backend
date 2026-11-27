@@ -14,8 +14,14 @@ const MAX_EXTRA_RUNS = 2;
 const quietly = (fn) => { try { Promise.resolve(fn()).catch(() => {}); } catch { /* ignored on purpose */ } };
 
 export function createOrchestrator({ store, brain = null, typing = null, log = () => {}, now = () => new Date() }) {
+  // Chats with a turn running in THIS process. A customer's second and third message, arriving while the AI is still
+  // answering the first, are picked up by that turn (the brain re-reads the chat before it sends, and the extra-run
+  // check below answers anything newer). Skipping them here, before any database read, saves ~6 requests per message.
+  // The database lock (acquireLock) still guards against other processes.
+  const running = new Set();
   return async function handleInboundMessage(input) {
     const { businessId, conversationId, contactId, message } = input;
+    if (brain && conversationId && running.has(conversationId) && !message?.isFromMe) return { status: 'skipped', reason: 'chat_busy', detail: SKIP_MESSAGES.chat_busy };
     // The WhatsApp number (account) this chat belongs to. The webhook passes it; older callers get it from the conversation.
     const accountId = input.accountId || (store.accountIdFor ? await store.accountIdFor(conversationId) : null) || null;
     const skip = (reason, extra = {}) => {
@@ -38,6 +44,7 @@ export function createOrchestrator({ store, brain = null, typing = null, log = (
 
     const token = await store.acquireLock(conversationId);
     if (!token) return skip('chat_busy');
+    running.add(conversationId);
 
     try {
       const slot = await store.claimSlot(businessId, conversationId, business.chat_ai_daily_cap);
@@ -78,6 +85,7 @@ export function createOrchestrator({ store, brain = null, typing = null, log = (
       }).catch(() => {});
       throw error;
     } finally {
+      running.delete(conversationId);
       await store.releaseLock(conversationId, token).catch((e) => log('error', 'Chat AI', 'Could not release the chat lock (it expires on its own)', { error: e.message }));
     }
   };

@@ -1,3 +1,4 @@
+import { advanceCampaignEnrollment } from '../sender-baileys/postSend.js'
 import { getBusinessForAccount, getContactsByIds, getConversationsByContactIds, selectAllPages } from '../lib/db.js'
 import { loadAccounts, accountCanOperate, accountOverrides, withAccountSettings } from '../lib/accounts.js'
 import { resolveMediaMergeFields, resolveMergeFields } from '../lib/mergeFields.js'
@@ -18,6 +19,9 @@ const MEMBER_PAGE = 1000      // Supabase's max rows per request
 const LANE_BACKLOG = Math.max(10, parseInt(process.env.CAMPAIGN_LANE_BACKLOG ?? '150'))
 const LANE_REFILL = Math.max(1, parseInt(process.env.CAMPAIGN_LANE_REFILL ?? '25'))
 let rotation = 0
+// campaign id -> { members, at }: the list size at the last full seed of that campaign
+const seedMemo = new Map()
+const SEED_FULL_EVERY_MS = 6 * 3_600_000
 
 const chunked = (items, size) => {
   const out = []
@@ -137,6 +141,14 @@ async function seedCampaignEnrollments(supabase) {
         .maybeSingle()
       if (!connectedSession) continue
     }
+    // Nothing new on the list since the last full seed? Then skip re-reading the whole list, its contacts and its
+    // enrolments (at 50 lists of 2,000 that re-read was ~600 MB of Supabase egress a day, to find nothing).
+    // One HEAD count tells us; a full seed still runs every SEED_FULL_EVERY_MS to pick up contacts that became eligible.
+    const { count: memberCount, error: countError } = await supabase.from('list_members')
+      .select('lead_id', { count: 'exact', head: true }).eq('list_id', campaign.list_id)
+    const memo = seedMemo.get(campaign.id)
+    if (!countError && memo && memo.members === memberCount && Date.now() - memo.at < SEED_FULL_EVERY_MS) continue
+
     // Paged: Supabase returns at most 1,000 rows per request, so one plain select only ever enrolled the first 1,000
     // people of a list and the rest silently never got the campaign (loadtest/followup-load.js, 1,500-person list).
     const members = []
@@ -199,6 +211,9 @@ async function seedCampaignEnrollments(supabase) {
       continue
     }
 
+    // A full, successful look at the list: remember its size, so the next cycles skip it until it changes.
+    if (!countError) seedMemo.set(campaign.id, { members: memberCount, at: Date.now() })
+
     const contactsById = new Map((contacts ?? []).map(contact => [contact.id, contact]))
     const existingByLead = new Map((existing ?? []).map(enrollment => [enrollment.lead_id, enrollment]))
     const rows = []
@@ -232,6 +247,7 @@ async function seedCampaignEnrollments(supabase) {
         const { error: rowError } = await supabase.from('campaign_enrollments').insert(row)
         if (!rowError) { insertedHere++; continue }
         if (rowError.code === '23505' || rowError.code === 'P0001') continue   // already enrolled / blocked by rule: expected
+        seedMemo.delete(campaign.id)   // try this list again next cycle
         log('error', 'engine', 'campaign_scheduler.enrollment_insert_failed', `Enrollment insert failed for campaign ${campaign.id}: ${rowError.message}`, {
           entity_id: campaign.id, details: { error: rowError.message, leadId: row.lead_id }
         })
@@ -503,12 +519,14 @@ export async function runCampaignScheduler(supabase, { seed = true } = {}) {
 
   // Dedupe — guards against a slow cycle overlapping the next one and double-queuing the same step.
   const existingQueue = new Set()
+  const sentQueue = new Set()   // the step already went out: an enrolment still waiting on it missed its bookkeeping
+  const repairs = []
   const stepCampaignIds = [...new Set(withStep.map(({ enrollment }) => enrollment.campaign_id))]
   for (const ids of chunked(leadIds, IN_CHUNK)) {
     for (const campaignChunk of chunked(stepCampaignIds, IN_CHUNK)) {
       const { data, error: existingError } = await supabase
         .from('follow_up_queue')
-        .select('campaign_id, contact_id, campaign_step')
+        .select('campaign_id, contact_id, campaign_step, status')
         .in('contact_id', ids)
         .in('campaign_id', campaignChunk)
         .in('status', ['pending', 'ready_to_send', 'sending', 'sent', 'failed'])
@@ -516,7 +534,11 @@ export async function runCampaignScheduler(supabase, { seed = true } = {}) {
         log('error', 'engine', 'campaign_scheduler.dedupe_lookup_failed', `Queue dedupe lookup failed: ${existingError.message}`, { details: { error: existingError.message } })
         return { queued: 0, error: existingError.message }
       }
-      for (const row of data ?? []) existingQueue.add(`${row.campaign_id}|${row.contact_id}|${row.campaign_step}`)
+      for (const row of data ?? []) {
+        const k = `${row.campaign_id}|${row.contact_id}|${row.campaign_step}`
+        existingQueue.add(k)
+        if (row.status === 'sent') sentQueue.add(k)
+      }
     }
   }
 
@@ -536,6 +558,10 @@ export async function runCampaignScheduler(supabase, { seed = true } = {}) {
     }
     // Known not to be on WhatsApp: nothing will ever go, so close their spot instead of leaving it stuck.
     if (contact.wa_exists === false) { exitedIds.push(enrollment.id); continue }
+    if (sentQueue.has(`${enrollment.campaign_id}|${enrollment.lead_id}|${step.step_number}`) && !campaign?.ai_managed && repairs.length < 100) {
+      repairs.push({ enrollment, step, campaign })
+      continue
+    }
     if (existingQueue.has(`${enrollment.campaign_id}|${enrollment.lead_id}|${step.step_number}`)) {
       log('debug', 'engine', 'campaign_scheduler.dedupe_skip', `Skipped enrollment ${enrollment.id}: queue item already exists for step ${step.step_number}`, {
         entity_id: enrollment.id, details: { step: step.step_number }
@@ -573,6 +599,18 @@ export async function runCampaignScheduler(supabase, { seed = true } = {}) {
 
   for (const ids of chunked(exitedIds, IN_CHUNK)) {
     await supabase.from('campaign_enrollments').update({ status: 'exited' }).in('id', ids)
+  }
+
+  // Enrolments whose step already went out (a crash cut off the sender's bookkeeping): move them on. Nothing is sent.
+  for (const { enrollment, step, campaign } of repairs) {
+    try {
+      await advanceCampaignEnrollment(supabase, { campaign_id: enrollment.campaign_id, contact_id: enrollment.lead_id, campaign_step: step.step_number, business_id: campaign?.business_id })
+      log('warn', 'engine', 'campaign_scheduler.enrollment_repaired', `Enrollment ${enrollment.id} was still waiting on step ${step.step_number}, which was already sent; moved on`, {
+        entity_id: enrollment.id, details: { step: step.step_number, campaignId: enrollment.campaign_id }
+      })
+    } catch (e) {
+      log('error', 'engine', 'campaign_scheduler.repair_failed', `Could not move enrollment ${enrollment.id} on: ${e.message}`, { entity_id: enrollment.id })
+    }
   }
 
   // ── Write: all queue rows together; a rejected batch is retried row by row so one bad row cannot block the rest ──

@@ -57,6 +57,9 @@ async function findExistingContact(businessId, ids, accountId = null) {
 // jid    - the chat's primary identity (what extractMessageJid returned)
 // altJid - the chat's other identity when WhatsApp supplied both (LID <-> phone JID)
 // accountId - the WhatsApp account (number) the chat came in on; contacts are separate per account
+const LAST_SEEN_REFRESH_MS = 5 * 60_000;
+const recentContactWrites = new Map();   // contact id -> { at, row } of our last update
+
 export async function getOrCreateContact(businessId, jid, pushName, altJid = null, accountId = null) {
     const ids = [...new Set([jid, altJid].filter(Boolean))];
     const lidJid = ids.find(isLidJid) || null;
@@ -79,6 +82,11 @@ export async function getOrCreateContact(businessId, jid, pushName, altJid = nul
                 && String(existing.phone).replace(/\D/g, '') === lidDigits(existing.social_id);
             if (phone && phoneIsLidDigits) patch.phone = phone;
 
+            // Nothing to record but "seen again" within LAST_SEEN_REFRESH_MS of our last write: skip the write. A customer
+            // sending three messages in a row used to cost three contact updates that changed nothing anyone reads.
+            const recent = recentContactWrites.get(existing.id);
+            if (Object.keys(patch).length === 1 && recent && Date.now() - recent.at < LAST_SEEN_REFRESH_MS) return recent.row;
+
             const { data: updated, error } = await supabase
                 .from('contacts')
                 .update(patch)
@@ -86,6 +94,8 @@ export async function getOrCreateContact(businessId, jid, pushName, altJid = nul
                 .select(CONTACT_COLS)
                 .single();
             if (error) throw error;
+            if (recentContactWrites.size > 50_000) recentContactWrites.clear();
+            recentContactWrites.set(existing.id, { at: Date.now(), row: updated });
             return updated;
         }
 
@@ -111,6 +121,7 @@ export async function getOrCreateContact(businessId, jid, pushName, altJid = nul
             .single();
 
         if (error) throw error;
+        if (created?.id) recentContactWrites.set(created.id, { at: Date.now(), row: created });
         return created;
     } catch (error) {
         logDbFailure('getOrCreateContact', { businessId, accountId, jid, altJid, pushName, phone }, error);
@@ -174,7 +185,25 @@ export async function syncWhatsAppContacts(businessId, rawContacts, accountId = 
 }
 
 // A contact belongs to one account, so its conversation does too (the database copies the contact's account).
+// contact -> conversation never changes once made (one conversation per business+contact), so it is remembered
+// instead of being looked up for every incoming message. Bounded: the oldest entries are dropped past CONV_CACHE_MAX.
+const CONV_CACHE_MAX = 50_000;
+const conversationIds = new Map();
+function rememberConversation(key, id) {
+    if (conversationIds.size >= CONV_CACHE_MAX) conversationIds.delete(conversationIds.keys().next().value);
+    conversationIds.set(key, id);
+    return id;
+}
+
 export async function getOrCreateConversation(businessId, contactId, jid) {
+    const cacheKey = `${businessId}|${contactId}`;
+    const known = conversationIds.get(cacheKey);
+    if (known) return known;
+    const id = await findOrCreateConversation(businessId, contactId, jid);
+    return id ? rememberConversation(cacheKey, id) : id;
+}
+
+async function findOrCreateConversation(businessId, contactId, jid) {
     try {
         const { data: existing, error: fetchError } = await supabase
             .from('conversations')
@@ -295,6 +324,8 @@ export async function updateLeadStateOnReply(contactId, currentState) {
     try {
         const { error } = await supabase.from('contacts').update({ lead_state: 'engaged' }).eq('id', contactId);
         if (error) throw error;
+        const recent = recentContactWrites.get(contactId);
+        if (recent?.row) recent.row = { ...recent.row, lead_state: 'engaged' };   // the next message of a burst does not repeat this
     } catch (error) {
         logDbFailure('updateLeadStateOnReply', { contactId, currentState }, error);
     }
@@ -393,7 +424,16 @@ export async function requestStageReview(conversationId, reason = 'responded') {
     }
 }
 
+// A burst of messages from one customer cancels their queued follow-ups once, not once per message. Safe: the sender
+// also refuses to send to anyone who wrote in the last few minutes (lead_recently_active), whatever the queue says.
+const CANCEL_DEBOUNCE_MS = 60_000;
+const lastCancelAt = new Map();
+
 export async function cancelPendingFollowUps(contactId) {
+    const at = lastCancelAt.get(contactId);
+    if (at && Date.now() - at < CANCEL_DEBOUNCE_MS) return;
+    if (lastCancelAt.size > 50_000) lastCancelAt.clear();
+    lastCancelAt.set(contactId, Date.now());
     try {
         const { data: cancelled, error } = await supabase.from('follow_up_queue')
             .update({ status: 'cancelled', skip_reason: 'lead_replied' })

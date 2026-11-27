@@ -11,6 +11,7 @@ Supabase project: every script refuses a non-local address.
 | `mock-evolution.js` | Fake Evolution/Baileys. Accepts sends and number lookups, records every message, flags duplicates. Numbers ending in 0 are "not on WhatsApp". `FAIL_RATE=0.05` makes 5% of sends fail. |
 | `followup-load.js` | Seeds N businesses x M contacts with a campaign, then runs the real campaign scheduler, scheduler worker and Baileys sender on a virtual clock (weeks in minutes). |
 | `dashboard-load.js` | Uploads a list and launches a campaign with the real `heysasareact` service code. |
+| `chat-burst-load.js` | Many customers writing at once: the real webhook intake and chat AI gates, with a stand-in brain (`--brain-ms`). Counts requests per message and brain calls per chat. Needs `schema-chat.sql` and the chat AI migrations applied. |
 | `onboarding-load.js` | Real history sync into the local DB, and the real setup runner for N businesses connecting at once (the analyser itself is simulated: one run per slot, `--per-contact-ms` per contact). |
 
 ## Run
@@ -29,6 +30,9 @@ node --import ./lib/register-dashboard.js dashboard-load.js --sizes 900,1500,500
 node onboarding-load.js --businesses 20 --contacts 2000 --spread-min 60 --history-land-min 10 --per-contact-ms 1500 --parallel-analyses 2
 LATENCY_MS=30 node pgrest-emulator.js   # (separate DB/port) then: node onboarding-load.js --history-chats 300
 ```
+
+Crash test: start `followup-load.js`, `kill -9` it mid-run a few times, then run it again with `--resume yes` and check
+`whatsapp.duplicates` (must be 0). Fake OpenAI outage: `--ai-rewrite yes --openai-down-hours 3`.
 
 Results land in `results/<label>.json`.
 
