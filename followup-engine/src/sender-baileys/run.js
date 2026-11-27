@@ -1,4 +1,4 @@
-import { processBaileysBatch, recoverStaleClaims } from './worker.js'
+import { processBaileysBatch, recoverStaleClaims, invalidateSessionsCache } from './worker.js'
 import { processChatAiOutbox } from './chatAiOutbox.js'
 import { processEventBatch } from './eventSender.js'
 import { processWebhookBatch } from './webhookDispatcher.js'
@@ -265,7 +265,7 @@ const chatAiChannel = supabase
 const senderChannel = supabase
   .channel('follow-up-sender-events')
   .on('postgres_changes', { event: '*', schema: 'public', table: 'follow_up_queue' }, () => wakeSenderFromEvent('queue', SENDER_QUEUE_GAP_MS))
-  .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_sessions' }, () => wakeSenderFromEvent('sessions', SENDER_OTHER_GAP_MS))
+  .on('postgres_changes', { event: '*', schema: 'public', table: 'whatsapp_sessions' }, () => { invalidateSessionsCache(); wakeSenderFromEvent('sessions', SENDER_OTHER_GAP_MS) })
   .on('postgres_changes', { event: '*', schema: 'public', table: 'campaigns' }, () => wakeSenderFromEvent('campaigns', SENDER_OTHER_GAP_MS))
   .on('postgres_changes', { event: '*', schema: 'public', table: 'businesses' }, () => wakeSenderFromEvent('businesses', SENDER_OTHER_GAP_MS))
   .on('postgres_changes', { event: '*', schema: 'public', table: 'contacts' }, () => { void onContactEvent() })

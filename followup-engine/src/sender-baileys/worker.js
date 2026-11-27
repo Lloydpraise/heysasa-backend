@@ -433,17 +433,27 @@ export async function buildLanes(db, sessionRows) {
 const LANE_REST_MAX_MS = 5 * 60_000
 const LANE_IDLE_REST_MS = 60_000
 const laneRest = new Map()   // lane key -> ms
+const SESSIONS_TTL_MS = 20_000
+let sessionsCache = null
+
+// A number connected or dropped (realtime on whatsapp_sessions): read the sessions fresh on the next pass.
+export function invalidateSessionsCache() { sessionsCache = null }
 
 export async function processBaileysBatch() {
   await healDemotedSessions(supabase).catch(() => {})
 
   // Paged: past 1,000 connected numbers a single read would silently leave the rest without a lane (never sending).
-  const { data: sessionRows, error } = await selectAllPages(() => supabase
+  // Cached for SESSIONS_TTL_MS: the sender wakes many times a minute with many numbers, and re-reading every connected
+  // session on each wake was ~125 MB of Supabase egress a day at 50 numbers. A number that just dropped is still
+  // caught at send time (instance_down), and the disconnect handling pauses its campaigns.
+  const cachedSessions = sessionsCache && Date.now() - sessionsCache.at < SESSIONS_TTL_MS ? sessionsCache.rows : null
+  const { data: sessionRows, error } = cachedSessions ? { data: cachedSessions, error: null } : await selectAllPages(() => supabase
     .from('whatsapp_sessions')
     .select('business_id, account_id, instance_name, updated_at')
     .eq('status', 'connected')
     .order('updated_at', { ascending: false })
     .order('instance_name', { ascending: true }))
+  if (!error && !cachedSessions) sessionsCache = { at: Date.now(), rows: sessionRows ?? [] }
   if (error) {
     log('error', 'sender', 'sender.fetch_batch_failed', `Failed to read connected sessions: ${error.message}`, { details: { error: error.message } })
     return { dispatched: 0, retryNeeded: true, wakeAt: null }
@@ -494,5 +504,6 @@ export async function processBaileysBatch() {
 export function _resetSenderForTests() {
   claimedAtSupported = true
   laneRest.clear()
+  sessionsCache = null
   lastHoldLog.clear()
 }
