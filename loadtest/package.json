@@ -1,0 +1,7 @@
+{
+  "name": "heysasa-loadtest",
+  "private": true,
+  "type": "module",
+  "description": "Local load tests: PostgREST emulator over local Postgres + mock WhatsApp. Never touches live services.",
+  "dependencies": { "pg": "8.13.1" }
+}

@@ -21,14 +21,38 @@ export function createOrchestrator(deps, options = {}) {
         runPollMs: 4_000,
         runStartGraceMs: 60_000,      // the analyser row must appear within this
         runTimeoutMs: 45 * 60_000,
-        busyRetryMs: 15_000,          // another analysis is running (409): wait and try again
-        maxBusyRetries: 80,
+        busyRetryMs: 15_000,          // the server is busy with analyses this runner did not start (409): wait and try again
+        maxBusyWaitMs: 6 * 60 * 60_000,
+        maxCatchUpRounds: 5,          // re-reads of the contact list after the planned bundles (chats that landed late) // give up on a bundle only after this long (it used to be 20 min, see below)
+        // How many analyses this runner starts at the same time. Must not be above the server's ANALYSIS_CONCURRENCY.
+        analysisSlots: Math.max(1, Number(process.env.SETUP_ANALYSIS_SLOTS || process.env.ANALYSIS_CONCURRENCY) || 2),
         firstBundle: FIRST_BUNDLE,
         nextBundle: NEXT_BUNDLE,
         ...options,
     };
     const active = new Set();
     const log = deps.log || (() => {});
+
+    // Analysis slots, shared by every setup this runner is doing. Load test (loadtest/onboarding-load.js): with one
+    // global analysis and a 20-minute busy limit, a second business that connected while a first one's 2,000 chats
+    // were being analysed failed setup with analysis_busy_too_long (4 of 5 businesses connecting within 30 minutes).
+    // Now a bundle waits for a slot instead of racing for the server every 15 seconds, and a business's FIRST bundle
+    // (the one that makes Home ready) goes ahead of other businesses' later bundles.
+    const waiting = [];
+    let slotsBusy = 0;
+    let ticket = 0;
+    function acquireSlot(first) {
+        if (slotsBusy < cfg.analysisSlots && !waiting.length) { slotsBusy++; return Promise.resolve(); }
+        return new Promise((resolve) => {
+            waiting.push({ first, seq: ticket++, resolve });
+            waiting.sort((a, b) => (a.first === b.first ? a.seq - b.seq : a.first ? -1 : 1));
+        });
+    }
+    function releaseSlot() {
+        const next = waiting.shift();
+        if (next) next.resolve();   // the slot passes straight to the next bundle
+        else slotsBusy = Math.max(0, slotsBusy - 1);
+    }
 
     async function waitForHistory(businessId, accountId) {
         const t0 = deps.now();
@@ -48,16 +72,26 @@ export function createOrchestrator(deps, options = {}) {
     }
 
     // Starts one analyser run and waits for it to finish. Returns { ok, error? }.
-    async function runBundle(businessId, body, accountId) {
-        const sinceIso = iso(deps.now() - 5_000);
+    async function runBundle(businessId, body, accountId, first = false) {
+        await acquireSlot(first);
+        try { return await runBundleInSlot(businessId, body, accountId); } finally { releaseSlot(); }
+    }
+
+    async function runBundleInSlot(businessId, body, accountId) {
+        let sinceIso = iso(deps.now() - 5_000);
         let launched = false;
-        for (let attempt = 0; attempt <= cfg.maxBusyRetries && !launched; attempt++) {
+        const waitStart = deps.now();
+        while (!launched) {
+            sinceIso = iso(deps.now() - 5_000);
             const res = await deps.launch('/debug/analysis/start', body);
-            if (res.status === 409) { await deps.sleep(cfg.busyRetryMs); continue; }   // someone else's analysis is running
+            if (res.status === 409) {   // an analysis someone else started (the owner, the debug console) is running
+                if (deps.now() - waitStart >= cfg.maxBusyWaitMs) return { ok: false, error: 'analysis_busy_too_long' };
+                await deps.sleep(cfg.busyRetryMs);
+                continue;
+            }
             if (res.status < 200 || res.status >= 300) return { ok: false, error: `analysis_start_${res.status}` };
             launched = true;
         }
-        if (!launched) return { ok: false, error: 'analysis_busy_too_long' };
 
         const t0 = deps.now();
         for (;;) {
@@ -110,11 +144,19 @@ export function createOrchestrator(deps, options = {}) {
             bundles_total: bundles.length, contacts_total: ids.length,
         });
 
-        for (let i = resumeFrom; i < bundles.length; i++) {
+        // Chats can keep landing after the history wait gives up (max 5 min): a big WhatsApp history is written one chat
+        // at a time. Contacts that arrived later used to be left out of setup for good (load test: history landing over
+        // 15 minutes, 1,000 of 3,000 chats analysed). After the planned bundles, the list is read again and anything new
+        // gets its own bundles, a few rounds at most.
+        const planned = new Set(ids.map(Number));
+        let catchUpRounds = 0;
+        let i = resumeFrom;
+        for (;;) {
+        for (; i < bundles.length; i++) {
             const first = i === 0;
             const body = { businessId, ...(accountId ? { accountId } : {}), contactIds: bundles[i], ...(first ? { discoverProducts: true, productsTextOnly: true } : {}) };
             const bundleStart = deps.now();
-            const result = await runBundle(businessId, body, accountId);
+            const result = await runBundle(businessId, body, accountId, first);
             timings.bundles[i] = { size: bundles[i].length, ms: deps.now() - bundleStart, ok: result.ok, discovery_text_only: first || undefined };
             if (!result.ok) { await put({ status: 'failed', error: result.error, timings }); return; }
 
@@ -132,6 +174,18 @@ export function createOrchestrator(deps, options = {}) {
             } else {
                 await put({ bundles_done: i + 1, timings });
             }
+        }
+            if (catchUpRounds >= cfg.maxCatchUpRounds) break;
+            catchUpRounds++;
+            await waitForHistory(businessId, accountId);
+            const latest = await deps.listContactIdsNewestFirst(businessId, accountId);
+            const extra = latest.filter((id) => !planned.has(Number(id)));
+            if (!extra.length) break;
+            for (const id of extra) planned.add(Number(id));
+            bundles.push(...planBundles(extra, { first: cfg.nextBundle, rest: cfg.nextBundle }));
+            timings.catch_up_contacts = (timings.catch_up_contacts || 0) + extra.length;
+            log('info', 'setup.catch_up', { businessId, accountId, extra: extra.length, round: catchUpRounds });
+            await put({ bundles_total: bundles.length, contacts_total: planned.size });
         }
 
         await put({ status: 'finishing' });

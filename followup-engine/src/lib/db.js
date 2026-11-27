@@ -264,3 +264,17 @@ export async function getLastNudge(s, businessId, nudgeType) {
     .order('sent_at', { ascending: false }).limit(1).maybeSingle()
   return data?.sent_at ?? null
 }
+// ── Paging ────────────────────────────────────────────────────
+// Supabase returns at most 1,000 rows per request (the project's "Max rows" setting), silently. Anything that
+// can grow past that (list members, connected numbers, businesses) must be read in pages.
+// makeQuery() must return a fresh, ORDERED query each call. Returns { data, error }.
+export const PAGE_ROWS = 1000
+export async function selectAllPages(makeQuery, pageSize = PAGE_ROWS) {
+  const data = []
+  for (let from = 0; ; from += pageSize) {
+    const { data: page, error } = await makeQuery().range(from, from + pageSize - 1)
+    if (error) return { data, error }
+    data.push(...(page ?? []))
+    if (!page || page.length < pageSize) return { data, error: null }
+  }
+}

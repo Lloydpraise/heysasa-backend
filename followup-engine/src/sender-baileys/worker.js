@@ -1,5 +1,5 @@
 import { supabase } from '../supabaseClient.js'
-import { getBusinessForAccount, getContact, getConversation } from '../lib/db.js'
+import { getBusinessForAccount, getContact, getConversation, selectAllPages } from '../lib/db.js'
 import { loadAccounts, accountCanOperate, laneKey } from '../lib/accounts.js'
 import { sendContentViaEvolution } from './evolutionSender.js'
 import { resolveSendTarget } from '../lib/sendTarget.js'
@@ -428,11 +428,13 @@ export async function buildLanes(db, sessionRows) {
 export async function processBaileysBatch() {
   await healDemotedSessions(supabase).catch(() => {})
 
-  const { data: sessionRows, error } = await supabase
+  // Paged: past 1,000 connected numbers a single read would silently leave the rest without a lane (never sending).
+  const { data: sessionRows, error } = await selectAllPages(() => supabase
     .from('whatsapp_sessions')
     .select('business_id, account_id, instance_name, updated_at')
     .eq('status', 'connected')
     .order('updated_at', { ascending: false })
+    .order('instance_name', { ascending: true }))
   if (error) {
     log('error', 'sender', 'sender.fetch_batch_failed', `Failed to read connected sessions: ${error.message}`, { details: { error: error.message } })
     return { dispatched: 0, retryNeeded: true, wakeAt: null }

@@ -1,4 +1,4 @@
-import { getBusinessForAccount, getContactsByIds, getConversationsByContactIds } from '../lib/db.js'
+import { getBusinessForAccount, getContactsByIds, getConversationsByContactIds, selectAllPages } from '../lib/db.js'
 import { loadAccounts, accountCanOperate, accountOverrides, withAccountSettings } from '../lib/accounts.js'
 import { resolveMediaMergeFields, resolveMergeFields } from '../lib/mergeFields.js'
 import { isBusinessAwake } from '../lib/timing.js'
@@ -12,6 +12,12 @@ import { planAiEnrollment } from '../followupAi/campaignPlanner.js'
 const BATCH_SIZE = parseInt(process.env.CAMPAIGN_BATCH_SIZE ?? '500')
 const IN_CHUNK = 100          // ids per .in() filter (keeps the request URL short)
 const INSERT_CHUNK = 200
+const MEMBER_PAGE = 1000      // Supabase's max rows per request
+// Campaign messages one WhatsApp number may have waiting in the queue (see campaignRoom). Above the highest daily cap
+// (100, or what the owner set) so a full day's sending is always ready, far below a whole list.
+const LANE_BACKLOG = Math.max(10, parseInt(process.env.CAMPAIGN_LANE_BACKLOG ?? '150'))
+const LANE_REFILL = Math.max(1, parseInt(process.env.CAMPAIGN_LANE_REFILL ?? '25'))
+let rotation = 0
 
 const chunked = (items, size) => {
   const out = []
@@ -34,9 +40,10 @@ async function pauseCampaign(supabase, campaignId, reason) {
 // (businesses.followup_ai_enabled) unless an account overrides it in
 // accounts.settings.
 async function syncCampaignsWithFollowupToggle(supabase) {
-  const { data: businesses, error } = await supabase
+  const { data: businesses, error } = await selectAllPages(() => supabase
     .from('businesses')
     .select('business_id, followup_ai_enabled')
+    .order('business_id', { ascending: true }))
   if (error) {
     log('error', 'engine', 'campaign_scheduler.toggle_lookup_failed', `followup_ai_enabled lookup failed: ${error.message}`, { details: { error: error.message } })
     return
@@ -130,10 +137,21 @@ async function seedCampaignEnrollments(supabase) {
         .maybeSingle()
       if (!connectedSession) continue
     }
-    const { data: members, error: memberError } = await supabase
-      .from('list_members')
-      .select('lead_id')
-      .eq('list_id', campaign.list_id)
+    // Paged: Supabase returns at most 1,000 rows per request, so one plain select only ever enrolled the first 1,000
+    // people of a list and the rest silently never got the campaign (loadtest/followup-load.js, 1,500-person list).
+    const members = []
+    let memberError = null
+    for (let from = 0; ; from += MEMBER_PAGE) {
+      const { data, error } = await supabase
+        .from('list_members')
+        .select('lead_id')
+        .eq('list_id', campaign.list_id)
+        .order('lead_id', { ascending: true })
+        .range(from, from + MEMBER_PAGE - 1)
+      if (error) { memberError = error; break }
+      members.push(...(data ?? []))
+      if (!data || data.length < MEMBER_PAGE) break
+    }
 
     if (memberError) {
       log('error', 'engine', 'campaign_scheduler.list_lookup_failed', `List lookup failed for campaign ${campaign.id}: ${memberError.message}`, {
@@ -243,6 +261,51 @@ async function seedCampaignEnrollments(supabase) {
 // also means campaign sends currently go through worker.js's zone-based
 // approval routing same as AI-drafted follow-ups — flag if campaigns
 // should instead always auto-send regardless of zone.
+// How many more campaign messages each active campaign may put in the queue now: its number's LANE_BACKLOG minus
+// what that number already has waiting (pending, ready or sending), shared out oldest campaign first. A number is only
+// topped up once at least LANE_REFILL rows have drained, so a busy number does not cost a set of reads every cycle.
+// Returns { campaigns, byCampaign: Map(campaignId -> room), error }.
+export async function campaignRoom(supabase, { backlog = LANE_BACKLOG, refill = LANE_REFILL } = {}) {
+  const { data: campaigns, error } = await selectAllPages(() => supabase.from('campaigns')
+    .select('id, business_id, account_id, whatsapp_instance_name, created_at')
+    .eq('status', 'active')
+    .order('created_at', { ascending: true })
+    .order('id', { ascending: true }))
+  if (error) return { campaigns: [], byCampaign: new Map(), error }
+  const byCampaign = new Map()
+  if (!campaigns.length) return { campaigns, byCampaign, error: null }
+  const laneOf = (c) => c.account_id ? `a:${c.account_id}` : `b:${c.business_id}|${c.whatsapp_instance_name ?? ''}`
+  const laneOfCampaign = new Map(campaigns.map(c => [c.id, laneOf(c)]))
+  // Waiting rows of these campaigns, counted per lane. With the backlog in place this is at most a few hundred rows
+  // per number, read in pages.
+  const waiting = new Map()
+  for (const ids of chunked(campaigns.map(c => c.id), IN_CHUNK)) {
+    const { data: rows, error: queueError } = await selectAllPages(() => supabase.from('follow_up_queue')
+      .select('id, campaign_id')
+      .in('campaign_id', ids)
+      .in('status', ['pending', 'ready_to_send', 'sending'])
+      .order('id', { ascending: true }))
+    if (queueError) return { campaigns, byCampaign, error: queueError }
+    for (const row of rows) {
+      const lane = laneOfCampaign.get(row.campaign_id)
+      waiting.set(lane, (waiting.get(lane) ?? 0) + 1)
+    }
+  }
+  const left = new Map()
+  for (const c of campaigns) {
+    const lane = laneOf(c)
+    if (!left.has(lane)) {
+      const free = backlog - (waiting.get(lane) ?? 0)
+      left.set(lane, free >= Math.min(refill, backlog) ? free : 0)
+    }
+    const give = left.get(lane)
+    byCampaign.set(c.id, give)
+    // Oldest campaign first; a younger campaign of the same number gets what the older one cannot use this cycle.
+    // (Unused room is handed on by the caller fetching fewer rows than offered; the next cycle evens it out.)
+  }
+  return { campaigns, byCampaign, error: null }
+}
+
 export async function runCampaignScheduler(supabase, { seed = true } = {}) {
   const now = new Date().toISOString()
 
@@ -254,22 +317,40 @@ export async function runCampaignScheduler(supabase, { seed = true } = {}) {
   const seeded = seed ? await seedCampaignEnrollments(supabase) : 0
   if (seeded) log('info', 'engine', 'campaign_scheduler.seeded', `Seeded ${seeded} campaign enrollments`, { details: { seeded } })
 
-  // Not one unordered query: with hundreds of enrollments already waiting in the queue (active, nothing new to do for
-  // them), a plain limit kept returning the same ones and new or due-for-step-2 enrollments starved. New (pending) ones
-  // go first, then active ones whose next step is due, then active ones with no time set; each page is ordered by id.
+  // Which enrollments to look at this cycle. Each WhatsApp number (lane) keeps at most LANE_BACKLOG campaign messages
+  // in the queue. It used to queue the WHOLE list at once: a 5,000-person campaign became 5,000 queue rows on day one
+  // (about 60,000 database requests in a burst while each row was checked) for a number that sends 100 a day, and
+  // the burst slowed every other business sharing the engine's request budget. Now a number's queue is topped up as
+  // it drains, so the work is spread over the days the sending takes anyway.
+  // Fetched per campaign (rotating start, so one big campaign cannot fill the batch and starve the rest); for each
+  // campaign new (pending) enrollments go first, then active ones whose next step is due, then active ones with no time.
   const dueCols = 'id, campaign_id, lead_id, current_step, status, step_order, schedule_reason'
   const due = []
   let error = null
-  const pages = [
-    () => supabase.from('campaign_enrollments').select(dueCols).eq('status', 'pending').or(`next_send_at.is.null,next_send_at.lte.${now}`),
-    () => supabase.from('campaign_enrollments').select(dueCols).eq('status', 'active').lte('next_send_at', now),
-    () => supabase.from('campaign_enrollments').select(dueCols).eq('status', 'active').is('next_send_at', null),
-  ]
-  for (const page of pages) {
+  const room = await campaignRoom(supabase)
+  if (room.error) {
+    log('error', 'engine', 'campaign_scheduler.backlog_lookup_failed', `Queue backlog lookup failed: ${room.error.message}`, { details: { error: room.error.message } })
+    return { queued: 0, error: room.error.message }
+  }
+  const open = room.campaigns.filter(c => (room.byCampaign.get(c.id) ?? 0) > 0)
+  const start = open.length ? rotation++ % open.length : 0
+  const ordered = [...open.slice(start), ...open.slice(0, start)]
+  for (const campaign of ordered) {
     if (due.length >= BATCH_SIZE) break
-    const res = await page().order('id', { ascending: true }).limit(BATCH_SIZE - due.length)
-    if (res.error) { error = res.error; break }
-    due.push(...(res.data ?? []))
+    let want = Math.min(room.byCampaign.get(campaign.id), BATCH_SIZE - due.length)
+    const pages = [
+      () => supabase.from('campaign_enrollments').select(dueCols).eq('campaign_id', campaign.id).eq('status', 'pending').or(`next_send_at.is.null,next_send_at.lte.${now}`),
+      () => supabase.from('campaign_enrollments').select(dueCols).eq('campaign_id', campaign.id).eq('status', 'active').lte('next_send_at', now),
+      () => supabase.from('campaign_enrollments').select(dueCols).eq('campaign_id', campaign.id).eq('status', 'active').is('next_send_at', null),
+    ]
+    for (const page of pages) {
+      if (want <= 0) break
+      const res = await page().order('id', { ascending: true }).limit(want)
+      if (res.error) { error = res.error; break }
+      due.push(...(res.data ?? []))
+      want -= res.data?.length ?? 0
+    }
+    if (error) break
   }
 
   if (error) {
