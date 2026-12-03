@@ -10,6 +10,9 @@ import {
   noteOpenAIRateLimited,
   setOpenAIUnavailable,
   shouldPauseOpenAIRequest,
+  isOpenAIPaused,
+  noteOpenAITransientFailure,
+  noteOpenAISuccess,
 } from './openAiGate.js'
 
 // Rate limits (429 rate_limit_exceeded) are waited out and retried; they never
@@ -48,6 +51,7 @@ export async function callOpenAI(options) {
     const cooldown = getOpenAICooldownMs()
     if (cooldown > 0) await sleep(Math.min(cooldown, MAX_WAIT_MS))
     if (shouldPauseOpenAIRequest()) return null // latched while we waited
+    if (isOpenAIPaused()) return null           // outage breaker open: nobody calls OpenAI until the pause ends
 
     let res
     try {
@@ -64,7 +68,8 @@ export async function callOpenAI(options) {
         clearTimeout(timeout)
       }
     } catch (e) {
-      // Network error / timeout: says nothing about credits, so never latch.
+      // Network error / timeout: says nothing about credits, so never latch. It does count towards the outage breaker.
+      noteOpenAITransientFailure()
       log('error', 'ai', 'ai.call_error', String(e?.message || 'OpenAI request failed'), { duration_ms: Date.now() - startedAt, details: { purpose: options.purpose ?? null } })
       return null
     }
@@ -72,6 +77,7 @@ export async function callOpenAI(options) {
     const durationMs = Date.now() - startedAt
 
     if (res.ok) {
+      noteOpenAISuccess()
       const data = await res.json()
       const usage = data.usage ?? {}
       // Every OpenAI response is billed here, in the one function all follow-up AI goes through.
@@ -100,7 +106,8 @@ export async function callOpenAI(options) {
           completionTokens: usage.completion_tokens ?? null,
         }
       })
-      return data.choices[0].message.content.trim()
+      // An empty answer is paid for but useless: the caller treats it as a failed try (and counts it).
+      return String(data.choices?.[0]?.message?.content ?? '').trim() || null
     }
 
     const errText = await res.text().catch(() => '')
@@ -119,6 +126,7 @@ export async function callOpenAI(options) {
       continue
     }
 
+    if (failure.kind === 'transient') noteOpenAITransientFailure()
     log('error', 'ai', 'ai.call_failed', `OpenAI returned ${res.status} (${failure.kind})`, { duration_ms: durationMs, details: errDetails })
     return null
   }

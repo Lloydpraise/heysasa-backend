@@ -724,7 +724,13 @@ async function callOpenAiJson({ model, system, user, maxTokens, promptId = null,
         const state = getOpenAIAvailabilityState();
         throw new FatalRunError(state.message || 'OpenAI Unavailable');
     }
+    // Retries that OpenAI never charged for (network, 5xx, rate limit) are cheap; an answer that came back but was cut
+    // off or was not valid JSON WAS paid for. So: up to `attempts` tries in all, but at most MAX_PAID_TRIES paid ones.
+    // At thousands of contacts, 4 paid tries per bad answer would quietly multiply the analysis bill.
+    const MAX_PAID_TRIES = 2;
+    let paidTries = 0;
     for (let attempt = 1; attempt <= attempts; attempt++) {
+        let paid = false;
         try {
             const cooldown = getOpenAICooldownMs();
             if (cooldown > 0) await sleep(Math.min(cooldown, 30000));
@@ -766,6 +772,7 @@ async function callOpenAiJson({ model, system, user, maxTokens, promptId = null,
                 throw new Error(`OpenAI API returned ${res.status}: ${errorBody.slice(0, 500)}`);
             }
             const body   = await res.json();
+            paid = true;
             // Bill the moment OpenAI answers: truncated / unparseable responses and every
             // retry are still charged by OpenAI, so they are billed too.
             if (billing) {
@@ -792,6 +799,7 @@ async function callOpenAiJson({ model, system, user, maxTokens, promptId = null,
         } catch (e) {
             if (e instanceof FatalRunError) throw e;
             lastError = e;
+            if (paid && ++paidTries >= MAX_PAID_TRIES) break;
             if (attempt < attempts) await sleep(Math.max(1500 * attempt, getOpenAICooldownMs()));
         }
     }

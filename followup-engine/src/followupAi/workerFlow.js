@@ -18,7 +18,6 @@ import { remainingSteps, reorderNext } from './stepPlan.js'
 import { logTurn } from './turns.js'
 import { requestStageChange } from './stageAsk.js'
 
-const AI_RETRY_MS = 10 * 60_000
 const STEP_COLUMNS = 'step_number, content, media, delay_hours, klt_phase, touchpoint_type'
 
 async function stopLead(supabase, { item, contact, kind, campaignId }) {
@@ -87,7 +86,7 @@ export async function processAiManagedItem(supabase, h, { item, contact, busines
   let decision = { action: 'send', reason: need.why, message: null, stepNumber: planned.step_number }
   if (need.needed) {
     const result = await runDirector(supabase, { business, contact, pack, conv, ctx, skills, planned, remaining, why: need.why })
-    if (!result.ok) return h.stallItem('ai_unavailable', AI_RETRY_MS)
+    if (!result.ok) return h.aiFailed()
     decision = result.decision
   }
   await logTurn(supabase, {
@@ -157,7 +156,7 @@ export async function processAiScheduledItem(supabase, h, { item, contact, busin
   if (need.needed) {
     const planned = { step_number: null, content: message || `(to be written) ${item.ai_intent ?? ''}`, klt_phase: null, touchpoint_type: 'ai_scheduled' }
     const result = await runDirector(supabase, { business, contact, pack, conv, ctx, skills: skills.filter(s => (s.used_by ?? []).includes('director')), planned, remaining: [], why: need.why })
-    if (!result.ok) return h.stallItem('ai_unavailable', AI_RETRY_MS)
+    if (!result.ok) return h.aiFailed()
     const d = result.decision
     await logTurn(supabase, { businessId: item.business_id, accountId: item.account_id ?? contact.account_id ?? null, contactId: contact.id, queueId: item.id, kind: 'director', decision: d.action, reason: d.reason, details: { standalone: true, why: need.why, stageAsk: d.stageAsk?.stage ?? null } })
     if (d.stageAsk) await requestStageChange(supabase, { businessId: item.business_id, accountId: item.account_id ?? contact.account_id ?? null, contact, conv, ask: d.stageAsk })
@@ -178,7 +177,7 @@ export async function processAiScheduledItem(supabase, h, { item, contact, busin
     message = await writeFollowupMessage(supabase, {
       business, contact, pack, conv, ctx, skills: skills.filter(s => (s.used_by ?? []).includes('writer')), intent: item.ai_intent,
     })
-    if (!message) return h.stallItem('ai_unavailable', AI_RETRY_MS)
+    if (!message) return h.aiFailed()
   }
 
   return finish(supabase, h, {

@@ -1,3 +1,4 @@
+import { cached } from './cache.js'
 // Ported 1:1 from db.ts — same queries, same field lists. No logic changes.
 import { log } from './log.js'
 
@@ -17,7 +18,14 @@ const BUSINESS_COLUMNS = `
 // the engine keeps working without them instead of treating every business as missing.
 const FOLLOWUP_AI_COLUMNS = `, followup_ai_scheduling, followup_min_gap_hours, followup_silence_hours, followup_approval_default`
 
+// Business settings change rarely; cached BUSINESS_TTL_MS (see cache.js). Callers get their own copy to modify.
+const BUSINESS_TTL_MS = 30_000
 export async function getBusiness(s, businessId) {
+  const row = await cached(s, `biz:${businessId}`, BUSINESS_TTL_MS, () => loadBusiness(s, businessId))
+  return row ? { ...row } : row
+}
+
+async function loadBusiness(s, businessId) {
   const full = await s.from('businesses').select(BUSINESS_COLUMNS + FOLLOWUP_AI_COLUMNS).eq('business_id', businessId).single()
   if (!full.error) return full.data
   const { data } = await s.from('businesses').select(BUSINESS_COLUMNS).eq('business_id', businessId).single()
@@ -29,6 +37,11 @@ export async function getBusiness(s, businessId) {
 // and AI switches for an account's follow-ups come from here. Without an account, the plain business row.
 export async function getBusinessForAccount(s, businessId, accountId = null) {
   if (!accountId) return getBusiness(s, businessId)
+  const row = await cached(s, `biz:${businessId}|acct:${accountId}`, BUSINESS_TTL_MS, () => loadBusinessForAccount(s, businessId, accountId))
+  return row ? { ...row } : row
+}
+
+async function loadBusinessForAccount(s, businessId, accountId) {
   try {
     const { data, error } = await s.rpc('account_settings', { p_account_id: accountId })
     if (!error && data && (!businessId || data.business_id === businessId)) return data
@@ -71,6 +84,11 @@ export async function getContactsByIds(s, ids, chunkSize = 200) {
 // The account's active pack, falling back to the business-wide one (account_id null). Without an account,
 // the business-wide pack, or the business's only active pack (single-number businesses).
 export async function getPersonaPack(s, businessId, accountId = null) {
+  // A pack is rebuilt a few times a month: cached 2 minutes.
+  return cached(s, `pack:${businessId}|${accountId ?? '-'}`, 120_000, () => loadPersonaPack(s, businessId, accountId))
+}
+
+async function loadPersonaPack(s, businessId, accountId) {
   const active = () => s.from('persona_packs').select('pack').eq('business_id', businessId).eq('is_active', true)
   if (accountId) {
     const { data } = await active().eq('account_id', accountId).limit(1).maybeSingle()
@@ -263,4 +281,18 @@ export async function getLastNudge(s, businessId, nudgeType) {
     .eq('nudge_type', nudgeType)
     .order('sent_at', { ascending: false }).limit(1).maybeSingle()
   return data?.sent_at ?? null
+}
+// ── Paging ────────────────────────────────────────────────────
+// Supabase returns at most 1,000 rows per request (the project's "Max rows" setting), silently. Anything that
+// can grow past that (list members, connected numbers, businesses) must be read in pages.
+// makeQuery() must return a fresh, ORDERED query each call. Returns { data, error }.
+export const PAGE_ROWS = 1000
+export async function selectAllPages(makeQuery, pageSize = PAGE_ROWS) {
+  const data = []
+  for (let from = 0; ; from += pageSize) {
+    const { data: page, error } = await makeQuery().range(from, from + pageSize - 1)
+    if (error) return { data, error }
+    data.push(...(page ?? []))
+    if (!page || page.length < pageSize) return { data, error: null }
+  }
 }

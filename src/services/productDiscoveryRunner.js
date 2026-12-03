@@ -874,7 +874,10 @@ async function callOpenAiJson(ctx, state, { promptId, model, user, maxTokens, in
     throw new FatalRunError(message);
   }
 
+  // Only answers that came back (cut off, not JSON) are paid for: at most 2 of those, however many free retries remain.
+  let paidTries = 0;
   for (let attempt = 1; attempt <= attempts; attempt++) {
+    let paid = false;
     try {
       const cooldown = getOpenAICooldownMs();
       if (cooldown > 0) {
@@ -910,7 +913,7 @@ async function callOpenAiJson(ctx, state, { promptId, model, user, maxTokens, in
         if (failure.kind === 'rate_limit') { noteOpenAIRateLimited(failure.retryAfterMs); throw new Error(`OpenAI rate limited (${res.status}); retrying after cooldown`); }
         throw new Error(`OpenAI API returned ${res.status}: ${body.slice(0, 300)}`);
       }
-      const body = await res.json();
+      const body = await res.json(); paid = true;
       // Bill the moment OpenAI answers. Truncated or unparseable responses (and retries) are still
       // charged by OpenAI, so they are billed too. Image tokens are inside usage.prompt_tokens.
       if (ctx.recordUsage) {
@@ -938,6 +941,7 @@ async function callOpenAiJson(ctx, state, { promptId, model, user, maxTokens, in
     } catch (e) {
       if (e instanceof FatalRunError) throw e;
       lastError = e;
+      if (paid && ++paidTries >= 2) break;
       if (attempt < attempts) {
         const waitMs = Math.max(1500 * attempt, getOpenAICooldownMs());
         warn('Products', `OpenAI ${promptId} attempt ${attempt}/${attempts} failed (${e.message}); retrying in ${waitMs}ms.`);

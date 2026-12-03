@@ -223,7 +223,10 @@ async function callOpenAI(systemPrompt, userPrompt, { json = true, maxTokens = 9
         throw new FatalRunError(state.message || 'OpenAI Unavailable');
     }
     let lastError;
+    // Only answers that came back (cut off, not JSON) are paid for: at most 2 of those, however many free retries remain.
+    let paidTries = 0;
     for (let attempt = 1; attempt <= attempts; attempt++) {
+        let paid = false;
         const controller = new AbortController();
         const timeout = setTimeout(() => controller.abort(), 45000);
         try {
@@ -273,7 +276,7 @@ async function callOpenAI(systemPrompt, userPrompt, { json = true, maxTokens = 9
                 throw new Error(`OpenAI returned ${res.status} (${purpose}): ${errorBody.slice(0, 500)}`);
             }
 
-            const body  = await res.json();
+            const body  = await res.json(); paid = true;
             const usage = body.usage || {};
             // Billed the moment OpenAI answers (a response that later fails to parse is still charged).
             await billAiUsage(supabase, {
@@ -293,6 +296,7 @@ async function callOpenAI(systemPrompt, userPrompt, { json = true, maxTokens = 9
             clearTimeout(timeout);
             if (e instanceof FatalRunError) throw e;
             lastError = e;
+            if (paid && ++paidTries >= 2) break;
             if (attempt < attempts) {
                 warn('OpenAI', `Attempt ${attempt}/${attempts} failed (${purpose}): ${e.message}. Retrying...`);
                 await sleep(Math.max(2000 * attempt, getOpenAICooldownMs()));

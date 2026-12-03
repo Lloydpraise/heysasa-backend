@@ -106,8 +106,14 @@ app.get('/public/stats', async (_req, res) => {
     }
 });
 
-let analysisProcess = null;
-let analysisBusinessId = null;
+// Analyses running now, one per business/account: key -> { process, info: { businessId, accountId, contactIds } }.
+// It used to be ONE analysis for the whole server, so a business connecting while another one's chats were being
+// analysed waited (and its setup failed after 20 minutes). Up to ANALYSIS_CONCURRENCY run side by side (default 2;
+// each is a run-local.js child with its own OpenAI and Supabase pacing, so raise it only with OpenAI headroom).
+const ANALYSIS_CONCURRENCY = Math.max(1, Number(process.env.ANALYSIS_CONCURRENCY) || 2);
+const analysisRuns = new Map();
+const analysisKey = (businessId, accountId) => `${businessId}|${accountId || ''}`;
+const firstAnalysis = () => analysisRuns.values().next().value || null;
 let followupProcess = null;
 let shuttingDown = false;
 const followupPort = process.env.FOLLOWUP_ENGINE_PORT || '3001';
@@ -209,10 +215,8 @@ function stopProcesses() {
         followupProcess.kill();
         followupProcess = null;
     }
-    if (analysisProcess) {
-        analysisProcess.kill();
-        analysisProcess = null;
-    }
+    for (const run of analysisRuns.values()) run.process.kill();
+    analysisRuns.clear();
 }
 
 // ─── Crash visibility ───────────────────────────────────────────────────────
@@ -275,15 +279,17 @@ setInterval(() => {
             heapUsedMb: Math.round(mem.heapUsed / 1024 / 1024),
             streamClients: getStreamClientCount(),
             followupEngineAlive: !!followupProcess,
-            analysisRunning: !!analysisProcess,
+            analysisRunning: analysisRuns.size,
         },
     });
 }, 60_000);
 
 function analysisStatus() {
-    return analysisProcess
-    ? { running: true, pid: analysisProcess.pid, ...analysisBusinessId }
-    : { running: false, businessId: null, contactIds: [] };
+    const first = firstAnalysis();
+    return first
+    ? { running: true, pid: first.process.pid, ...first.info, runningCount: analysisRuns.size, slots: ANALYSIS_CONCURRENCY,
+        runs: [...analysisRuns.values()].map((r) => ({ pid: r.process.pid, businessId: r.info.businessId, accountId: r.info.accountId })) }
+    : { running: false, businessId: null, contactIds: [], runningCount: 0, slots: ANALYSIS_CONCURRENCY };
 }
 
 // Latest analysis run for one business (or one of its accounts when a scope is given), from the database.
@@ -309,9 +315,17 @@ async function latestAnalysisRun(businessId, scope = null) {
     };
 }
 
+function analysisRunFor(businessId, scope = null) {
+    for (const run of analysisRuns.values()) {
+        if (run.info.businessId !== businessId) continue;
+        if (!scope?.accountId || !run.info.accountId || run.info.accountId === scope.accountId) return run;
+    }
+    return null;
+}
+
 async function analysisStatusFor(businessId, scope = null) {
-    const mine = !!analysisProcess && analysisBusinessId?.businessId === businessId
-        && (!scope?.accountId || !analysisBusinessId?.accountId || analysisBusinessId.accountId === scope.accountId);
+    const mineRun = analysisRunFor(businessId, scope);
+    const mine = !!mineRun;
     const run = await latestAnalysisRun(businessId, scope);
     const state = mine ? 'running' : (run?.status === 'completed' ? 'completed' : run?.status === 'failed' ? 'failed' : 'idle');
     return { state, running: mine, businessId, accountId: scope?.accountId ?? null, run };
@@ -319,8 +333,8 @@ async function analysisStatusFor(businessId, scope = null) {
 
 app.get('/debug/analysis/status', requireDebugToken, async (req, res, next) => {
     try {
-        const businessId = req.query.businessId || analysisBusinessId?.businessId || null;
-        res.json({ running: !!analysisProcess, ...(businessId ? await analysisStatusFor(businessId) : {}) });
+        const businessId = req.query.businessId || firstAnalysis()?.info.businessId || null;
+        res.json({ running: analysisRuns.size > 0, runningCount: analysisRuns.size, slots: ANALYSIS_CONCURRENCY, ...(businessId ? await analysisStatusFor(businessId) : {}) });
     } catch (error) { next(error); }
 });
 
@@ -495,8 +509,12 @@ async function startAnalysis(req, res) {
     const scope = await scopeOrDebug(req, res);
     if (!scope) return;
 
-    if (analysisProcess) {
-        res.status(409).json({ ok: false, message: 'Analysis is already running', ...analysisStatus() });
+    if (analysisRunFor(scope.businessId, scope.accountId ? { accountId: scope.accountId } : null)) {
+        res.status(409).json({ ok: false, message: 'Analysis is already running for this business', ...analysisStatus() });
+        return;
+    }
+    if (analysisRuns.size >= ANALYSIS_CONCURRENCY) {
+        res.status(409).json({ ok: false, message: 'The analyser is busy with other businesses; try again shortly', ...analysisStatus() });
         return;
     }
 
@@ -539,9 +557,15 @@ async function startAnalysis(req, res) {
         }
     }
 
-    analysisBusinessId = { businessId, accountId, contactIds };
-    debugLog('info', 'Analysis worker', 'Starting run-local.js', { projectRoot, businessId, accountId, contactIds });
-    analysisProcess = spawn(process.execPath, ['run-local.js'], {
+    // Checked again after the awaits above, so two requests for the same business cannot both start one.
+    const key = analysisKey(businessId, accountId);
+    if (analysisRuns.has(key) || analysisRunFor(businessId, accountId ? { accountId } : null) || analysisRuns.size >= ANALYSIS_CONCURRENCY) {
+        res.status(409).json({ ok: false, message: 'Analysis is already running', ...analysisStatus() });
+        return;
+    }
+    const info = { businessId, accountId, contactIds };
+    debugLog('info', 'Analysis worker', 'Starting run-local.js', { projectRoot, businessId, accountId, contactIds, running: analysisRuns.size + 1, slots: ANALYSIS_CONCURRENCY });
+    const child = spawn(process.execPath, ['run-local.js'], {
         cwd: projectRoot,
         env: {
             ...process.env,
@@ -555,37 +579,37 @@ async function startAnalysis(req, res) {
         },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
+    analysisRuns.set(key, { process: child, info });
+    const finish = () => { if (analysisRuns.get(key)?.process === child) analysisRuns.delete(key); };
 
     let analysisStdoutPending = '';
     let analysisStderrPending = '';
-    analysisProcess.stdout.on('data', (chunk) => {
+    child.stdout.on('data', (chunk) => {
         analysisStdoutPending += chunk.toString();
         const lines = analysisStdoutPending.split(/\r?\n/);
         analysisStdoutPending = lines.pop() || '';
         for (const line of lines) forwardChildLine(line, 'info', 'analysis');
     });
-    analysisProcess.stderr.on('data', (chunk) => {
+    child.stderr.on('data', (chunk) => {
         analysisStderrPending += chunk.toString();
         const lines = analysisStderrPending.split(/\r?\n/);
         analysisStderrPending = lines.pop() || '';
         for (const line of lines) forwardChildLine(line, 'error', 'analysis');
     });
-    analysisProcess.on('error', (error) => {
-        logEvent({ level: 'error', area: 'analysis', event: 'analysis.spawn_failed', message: 'Could not start run-local.js', details: { error } });
-        analysisProcess = null;
-        analysisBusinessId = null;
+    child.on('error', (error) => {
+        logEvent({ level: 'error', area: 'analysis', event: 'analysis.spawn_failed', message: 'Could not start run-local.js', business_id: businessId, details: { error } });
+        finish();
     });
-    analysisProcess.on('close', (code, signal) => {
+    child.on('close', (code, signal) => {
         if (analysisStdoutPending.trim()) forwardChildLine(analysisStdoutPending, 'info', 'analysis');
         if (analysisStderrPending.trim()) forwardChildLine(analysisStderrPending, 'error', 'analysis');
         logEvent({
             level: code === 0 ? 'ok' : 'error', area: 'analysis', event: 'analysis.finished',
             message: `Finished with code ${code}${signal ? ` (${signal})` : ''}`,
-            business_id: analysisBusinessId?.businessId ?? null,
-            details: { code, signal },
+            business_id: businessId,
+            details: { code, signal, accountId },
         });
-        analysisProcess = null;
-        analysisBusinessId = null;
+        finish();
     });
 
     res.status(202).json({ ok: true, message: 'Analysis started', ...analysisStatus() });
@@ -606,7 +630,7 @@ app.get('/analysis/status', async (req, res, next) => {
 
         // Only ever this user's business (and the selected account), never another's run.
         const status = await analysisStatusFor(scope.businessId, scope);
-        return res.json({ ...status, contactIds: status.running ? analysisBusinessId.contactIds : [] });
+        return res.json({ ...status, contactIds: status.running ? (analysisRunFor(scope.businessId, scope)?.info.contactIds ?? []) : [] });
     } catch (error) {
         return next(error);
     }
@@ -709,7 +733,7 @@ app.get('/debug/api/summary', requireDebugToken, async (_req, res) => {
         ok: true,
         evolution: evolutionOk,
         followupEngine: { running: !!followupProcess && !followupProcess.killed, pid: followupProcess?.pid ?? null },
-        analysis: { running: !!analysisProcess },
+        analysis: { running: analysisRuns.size > 0, runningCount: analysisRuns.size, slots: ANALYSIS_CONCURRENCY },
         openai: openAiState,
         openaiKeyPresent: !!process.env.OPENAI_API_KEY,
         streamClients: getStreamClientCount(),

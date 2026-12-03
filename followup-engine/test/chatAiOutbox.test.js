@@ -238,3 +238,52 @@ test('a suspended or disconnected account sends nothing', async () => {
   assert.equal(s2.sends.length, 0)
   assert.equal(s2.state.chat_ai_outbox[0].error, 'whatsapp_not_connected')
 })
+
+// ── Send retries: the AI writes once, only the send is retried, and only when it cannot have reached the customer ──
+test('a 5xx from Evolution is retried up to 5 sends in all, then failed and reported once', async () => {
+  const alerts = []
+  let calls = 0
+  const { state, deps } = setup([item({ id: 'o1' })], {
+    send: async () => { calls++; return { ok: false, error: '500: Internal Server Error' } },
+    alert: (it, reason) => alerts.push([it.id, reason]),
+  })
+  const r = await processChatAiOutbox(deps)
+  assert.equal(calls, 5)
+  assert.equal(r.failed, 1)
+  assert.equal(state.chat_ai_outbox[0].status, 'failed')
+  assert.equal(state.chat_ai_outbox[0].attempts, 5)
+  assert.deepEqual(alerts, [['o1', '500: Internal Server Error']])
+})
+
+test('a blip that clears on the 3rd try sends once, with no alert', async () => {
+  const alerts = []
+  let calls = 0
+  const { state, deps } = setup([item({ id: 'o1' })], {
+    send: async () => { calls++; return calls < 3 ? { ok: false, error: 'fetch failed' } : { ok: true, messageId: 'W1' } },
+    alert: (...a) => alerts.push(a),
+  })
+  const r = await processChatAiOutbox(deps)
+  assert.deepEqual([calls, r.sent, alerts.length], [3, 1, 0])
+  assert.equal(state.chat_ai_outbox[0].status, 'sent')
+})
+
+test('a timeout or a WhatsApp rate limit is never retried (double message / ban risk)', async () => {
+  for (const error of ['The operation was aborted due to timeout', '429: rate-overlimit']) {
+    let calls = 0
+    const { deps } = setup([item({ id: 'o1' })], { send: async () => { calls++; return { ok: false, error } }, alert: () => {} })
+    await processChatAiOutbox(deps)
+    assert.equal(calls, 1, error)
+  }
+})
+
+test('when a number keeps failing, the next replies fail fast instead of knocking 5 times each', async () => {
+  const alerts = []
+  let calls = 0
+  const items = Array.from({ length: 20 }, (_, i) => item({ id: `o${i}`, conversation_id: `c${i}`, created_at: `2026-10-04T09:59:${String(10 + i).padStart(2, '0')}Z` }))
+  const { state, deps } = setup(items, { send: async () => { calls++; return { ok: false, error: '503: Service Unavailable' } }, alert: (it, reason) => alerts.push(reason) })
+  const r = await processChatAiOutbox(deps)
+  assert.equal(r.failed, 20)
+  assert.equal(calls, 5, 'only the first reply knocked; the lane then paused')
+  assert.ok(state.chat_ai_outbox.slice(1).every((o) => o.error === 'whatsapp_unavailable'))
+  assert.equal(alerts.length, 1, 'whatsapp_unavailable fast-fails do not open more incidents')
+})

@@ -16,12 +16,9 @@ import { effectiveDailyCap } from '../lib/warmup.js'
 import { resolveSendTarget } from '../lib/sendTarget.js'
 import { NON_CUSTOMER_TYPES } from '../lib/leadTypes.js'
 import { processAiManagedItem, processAiScheduledItem } from '../followupAi/workerFlow.js'
+import { decideAiRetry } from '../lib/aiRetry.js'
 
 const STALL_RETRY_MS = 5 * 60_000
-// When the AI call itself failed (rate limit, outage, out of credits) the
-// follow-up is still wanted. Stall and retry later instead of skipping it
-// forever, which used to silently burn every due follow-up during an outage.
-const AI_RETRY_MS = 10 * 60_000
 
 export async function runWorker(supabase, queueItemId) {
   if (!queueItemId) throw new Error('queue_item_id required')
@@ -61,6 +58,19 @@ export async function runWorker(supabase, queueItemId) {
       details: { reason, retryInMs, campaignId: item?.campaign_id ?? null }
     })
     return { status: 'stalled', reason }
+  }
+
+  // The AI could not write this follow-up. Bounded: see lib/aiRetry.js (3 paid tries at most, outages do not count).
+  const aiFailed = async () => {
+    const d = decideAiRetry(item?.skip_reason)
+    if (d.action === 'give_up') {
+      log('warn', 'scheduler', 'scheduler.ai_gave_up', `The AI failed ${d.tries} times on this follow-up; skipped`, {
+        business_id: item?.business_id ?? null, contact_id: item?.contact_id ?? null, entity_id: queueItemId,
+        details: { tries: d.tries, campaignId: item?.campaign_id ?? null }
+      })
+      return skipItem(d.reason)
+    }
+    return stallItem(d.reason, d.retryInMs)
   }
 
   // ── 1. Get queue item ────────────────────────────────────────
@@ -235,7 +245,7 @@ export async function runWorker(supabase, queueItemId) {
 
     // Follow-up AI campaigns: the director decides before anything is written or sent.
     if (campaign?.ai_managed) {
-      return processAiManagedItem(supabase, { skipItem, stallItem, updateQueueItem }, { item, contact, business, pack, conv, campaign })
+      return processAiManagedItem(supabase, { skipItem, stallItem, updateQueueItem, aiFailed }, { item, contact, business, pack, conv, campaign })
     }
 
     let finalMessage = item.final_message || item.draft_message || ''
@@ -261,7 +271,7 @@ export async function runWorker(supabase, queueItemId) {
           }).eq('id', queueItemId)
           return { status: 'skipped', reason: 'qc_failed', issues: result.issues }
         }
-        return result.reason === 'generation_failed' ? stallItem('ai_unavailable', AI_RETRY_MS) : skipItem(result.reason)
+        return result.reason === 'generation_failed' ? aiFailed() : skipItem(result.reason)
       }
       finalMessage = result.finalMessage
       draft = result.draft
@@ -295,7 +305,7 @@ export async function runWorker(supabase, queueItemId) {
 
   // Follow-ups the AI scheduled on its own: director, writer and quality control, routed by the owner's AI scheduling setting.
   if (item.authored_by === 'ai_scheduled') {
-    return processAiScheduledItem(supabase, { skipItem, stallItem, updateQueueItem }, { item, contact, business, pack, conv })
+    return processAiScheduledItem(supabase, { skipItem, stallItem, updateQueueItem, aiFailed }, { item, contact, business, pack, conv })
   }
 
   // ── 10-16. Standalone items: resolve the message first ─────────
@@ -317,7 +327,7 @@ export async function runWorker(supabase, queueItemId) {
         }).eq('id', queueItemId)
         return { status: 'skipped', reason: 'qc_failed', issues: result.issues }
       }
-      return result.reason === 'generation_failed' ? stallItem('ai_unavailable', AI_RETRY_MS) : skipItem(result.reason)
+      return result.reason === 'generation_failed' ? aiFailed() : skipItem(result.reason)
     }
     finalMessage = result.finalMessage
     draft = result.draft

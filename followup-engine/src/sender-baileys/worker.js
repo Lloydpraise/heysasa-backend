@@ -1,5 +1,5 @@
 import { supabase } from '../supabaseClient.js'
-import { getBusinessForAccount, getContact, getConversation } from '../lib/db.js'
+import { getBusinessForAccount, getContact, getConversation, selectAllPages } from '../lib/db.js'
 import { loadAccounts, accountCanOperate, laneKey } from '../lib/accounts.js'
 import { sendContentViaEvolution } from './evolutionSender.js'
 import { resolveSendTarget } from '../lib/sendTarget.js'
@@ -27,6 +27,7 @@ import { nextAwakeAt } from '../lib/wakeTimes.js'
 //   4. Everything that could have changed since the message was queued is re-checked right before it goes
 //      (opt-out, customer type, replies, holds, balance), because a big campaign waits in the queue for days.
 const POOL_PER_BUSINESS = 25
+const POOL_COLUMNS = 'id, business_id, account_id, contact_id, campaign_id, scheduled_at'
 const STALE_CLAIM_MS = 2 * 60_000
 const REPLY_WINDOW_MS = 2 * 3_600_000
 const HOLD_LOG_EVERY_MS = 10 * 60_000
@@ -87,6 +88,7 @@ export async function recoverStaleClaims() {
 
   let requeued = 0
   let closedAsSent = 0
+  let assumedSent = 0
   for (const row of data) {
     const since = row.claimed_at ?? new Date(Date.now() - 30 * 60_000).toISOString()
     const { data: outbound } = await supabase.from('messages').select('id')
@@ -96,13 +98,32 @@ export async function recoverStaleClaims() {
       await supabase.from('follow_up_queue').update({ status: 'sent', processed_at: new Date().toISOString(), last_dispatch_error: 'recovered_already_sent' })
         .eq('id', row.id).eq('status', 'sending')
       closedAsSent++
+    } else if (row.claimed_at) {
+      // Claimed, and the claim is taken right before WhatsApp is called: the process most likely died after WhatsApp
+      // accepted the message but before we saved it (the load test's crash run caught exactly this, as a double send).
+      // We cannot ask WhatsApp, so the message is treated as sent and NEVER sent again. Worst case a customer misses one
+      // follow-up; the other way round, they get the same message twice, which is what gets numbers reported.
+      const { data: claimedRow } = await supabase.from('follow_up_queue').update({ last_dispatch_error: 'assumed_sent_after_restart' })
+        .eq('id', row.id).eq('status', 'sending').select('*').maybeSingle()
+      if (claimedRow) {
+        try {
+          const contact = await getContact(supabase, claimedRow.contact_id)
+          const business = await getBusinessForAccount(supabase, claimedRow.business_id, claimedRow.account_id ?? contact?.account_id ?? null)
+          await recordSuccessfulSend(supabase, { item: claimedRow, contact, business, finalMessage: claimedRow.final_message, whatsappMessageId: null })
+        } catch (e) {
+          await supabase.from('follow_up_queue').update({ status: 'sent', processed_at: new Date().toISOString() }).eq('id', row.id).eq('status', 'sending')
+          log('error', 'sender', 'sender.stale_claim_bookkeeping_failed', `Stale claim ${row.id} closed as sent, but its bookkeeping failed: ${e.message}`, { entity_id: row.id })
+        }
+      }
+      assumedSent++
     } else {
+      // Old rows without claimed_at (before that column existed): nothing says when WhatsApp was called. Re-queued as before.
       await supabase.from('follow_up_queue').update({ status: 'ready_to_send', last_dispatch_error: 'recovered_stale_sending_claim' })
         .eq('id', row.id).eq('status', 'sending')
       requeued++
     }
   }
-  log('warn', 'sender', 'sender.stale_claims_recovered', `Recovered ${data.length} stale sending claim(s): ${requeued} back in the queue, ${closedAsSent} were already sent`, { details: { requeued, closedAsSent, ids: data.map(r => r.id) } })
+  log('warn', 'sender', 'sender.stale_claims_recovered', `Recovered ${data.length} stale sending claim(s): ${requeued} back in the queue, ${closedAsSent} were already sent, ${assumedSent} treated as sent (crash right after sending)`, { details: { requeued, closedAsSent, assumedSent, ids: data.map(r => r.id) } })
 }
 
 async function claimItem(item) {
@@ -193,9 +214,11 @@ async function processLane(lane, ctx) {
   }
 
   // ── Read this lane's oldest due messages ─────────────────────────────────────────────────
+  // Only the columns needed to pick the next message: a lane sends at most one per pass, so reading 25 full rows (message
+  // text, media, notes) to use one was most of the sender's Supabase egress. The chosen row is then read in full.
   let itemsQuery = supabase
     .from('follow_up_queue')
-    .select('*')
+    .select(POOL_COLUMNS)
     .eq('status', 'ready_to_send')
     .eq('channel', 'baileys')
     .eq('business_id', businessId)
@@ -213,8 +236,15 @@ async function processLane(lane, ctx) {
 
   const lookupWaitCampaigns = new Set()
 
-  for (const item of items) {
+  for (const light of items) {
+    let item = light
     try {
+      if (light.campaign_id && lookupWaitCampaigns.has(light.campaign_id)) continue
+      const { data: full, error: fullError } = await supabase.from('follow_up_queue').select('*')
+        .eq('id', light.id).eq('status', 'ready_to_send').maybeSingle()
+      if (fullError) throw new Error(`could not read queue row: ${fullError.message}`)
+      if (!full) continue   // taken or changed since the pool was read
+      item = full
       const outcome = await processItem(item, { business, lane, ctx, lookupWaitCampaigns })
       if (outcome === 'sent') return 1
       if (outcome === 'attempted' || outcome === 'hold') return 0
@@ -425,14 +455,35 @@ export async function buildLanes(db, sessionRows) {
   return { lanes: [...lanes, ...legacy.values()], held }
 }
 
+// A lane that has to wait (send gap, cool-down, daily cap, quiet hours) is not re-read on every pass.
+// Without this, every wake-up of ANY number re-read EVERY number's business row, caps and counters: with 50 numbers
+// that was ~550k Supabase requests a day (two thirds of them for lanes that could not send anyway), the same volume that
+// nearly got the project locked on the free tier in October. A rest is never longer than LANE_REST_MAX_MS, so a
+// changed setting (a higher cap, new hours) is picked up within a few minutes.
+const LANE_REST_MAX_MS = 5 * 60_000
+const LANE_IDLE_REST_MS = 60_000
+const laneRest = new Map()   // lane key -> ms
+const SESSIONS_TTL_MS = 20_000
+let sessionsCache = null
+
+// A number connected or dropped (realtime on whatsapp_sessions): read the sessions fresh on the next pass.
+export function invalidateSessionsCache() { sessionsCache = null }
+
 export async function processBaileysBatch() {
   await healDemotedSessions(supabase).catch(() => {})
 
-  const { data: sessionRows, error } = await supabase
+  // Paged: past 1,000 connected numbers a single read would silently leave the rest without a lane (never sending).
+  // Cached for SESSIONS_TTL_MS: the sender wakes many times a minute with many numbers, and re-reading every connected
+  // session on each wake was ~125 MB of Supabase egress a day at 50 numbers. A number that just dropped is still
+  // caught at send time (instance_down), and the disconnect handling pauses its campaigns.
+  const cachedSessions = sessionsCache && Date.now() - sessionsCache.at < SESSIONS_TTL_MS ? sessionsCache.rows : null
+  const { data: sessionRows, error } = cachedSessions ? { data: cachedSessions, error: null } : await selectAllPages(() => supabase
     .from('whatsapp_sessions')
     .select('business_id, account_id, instance_name, updated_at')
     .eq('status', 'connected')
     .order('updated_at', { ascending: false })
+    .order('instance_name', { ascending: true }))
+  if (!error && !cachedSessions) sessionsCache = { at: Date.now(), rows: sessionRows ?? [] }
   if (error) {
     log('error', 'sender', 'sender.fetch_batch_failed', `Failed to read connected sessions: ${error.message}`, { details: { error: error.message } })
     return { dispatched: 0, retryNeeded: true, wakeAt: null }
@@ -460,8 +511,16 @@ export async function processBaileysBatch() {
 
   let dispatched = 0
   for (const lane of shuffle(lanes)) {
+    const restUntil = laneRest.get(lane.key) ?? 0
+    if (restUntil > Date.now()) { ctx.wake(restUntil); continue }
+    laneRest.delete(lane.key)
+    let laneWake = null
+    const laneCtx = { ...ctx, wake(at) { if (Number.isFinite(at) && (laneWake === null || at < laneWake)) laneWake = at; ctx.wake(at) } }
     try {
-      dispatched += await processLane(lane, ctx)
+      const sent = await processLane(lane, laneCtx)
+      dispatched += sent
+      if (laneCtx.retry) ctx.retry = true
+      if (!sent && !laneCtx.retry) laneRest.set(lane.key, Math.min(laneWake ?? Date.now() + LANE_IDLE_REST_MS, Date.now() + LANE_REST_MAX_MS))
     } catch (e) {
       log('error', 'sender', 'sender.business_pass_failed', `Sender pass failed for ${lane.businessId}${lane.accountId ? ` (account ${lane.accountId})` : ''}: ${e.message}`, { business_id: lane.businessId, details: { accountId: lane.accountId, error: { name: e.name, message: e.message } } })
       ctx.retry = true
@@ -474,5 +533,7 @@ export async function processBaileysBatch() {
 
 export function _resetSenderForTests() {
   claimedAtSupported = true
+  laneRest.clear()
+  sessionsCache = null
   lastHoldLog.clear()
 }

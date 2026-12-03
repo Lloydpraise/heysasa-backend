@@ -274,3 +274,40 @@ export async function checkOpenAIAvailability({ force = false } = {}) {
     };
   }
 }
+
+// ── Outage breaker (5xx, timeouts, network) ──────────────────────────────────
+// Failed calls cost nothing, but at scale thousands of queued jobs each retrying on their own timer would keep
+// hammering a provider that is down, and flood the logs. After OUTAGE_TRIP failures in a row the breaker opens: every
+// caller in this process skips OpenAI (and must not count that as a failed try of its own job) until the pause ends.
+// The first call after the pause is the probe; if it fails too, the next pause is longer. Any success closes it.
+const OUTAGE_TRIP = 5;
+const OUTAGE_PAUSES_MS = [1, 2, 5, 10, 15].map((m) => m * 60_000);
+let outageFailures = 0;
+let outageTrips = 0;
+let outageUntil = 0;
+
+export function noteOpenAITransientFailure() {
+  if (Date.now() < outageUntil) return;   // already open: calls that were in flight when it tripped do not stretch it
+  outageFailures += 1;
+  if (outageFailures >= OUTAGE_TRIP || outageTrips > 0) {
+    outageUntil = Date.now() + OUTAGE_PAUSES_MS[Math.min(outageTrips, OUTAGE_PAUSES_MS.length - 1)];
+    outageTrips += 1;
+    outageFailures = 0;
+  }
+}
+
+export function noteOpenAISuccess() {
+  outageFailures = 0;
+  outageTrips = 0;
+  outageUntil = 0;
+}
+
+// True while the breaker is open (a provider outage), or while the gate is latched (credits gone / bad key).
+// Callers should treat this as "the AI is paused for everyone", not as a failure of the job in hand.
+export function isOpenAIPaused() {
+  return shouldPauseOpenAIRequest() || Date.now() < outageUntil;
+}
+
+export function openAIPausedForMs() {
+  return Math.max(0, outageUntil - Date.now());
+}
