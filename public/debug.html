@@ -69,6 +69,17 @@
   .card .label { color: var(--muted); font-size: 10.5px; text-transform: uppercase; letter-spacing: .04em; margin-bottom: 4px; }
   .card .value { font-size: 15px; font-weight: 600; }
   .card .sub { color: var(--muted); font-size: 11px; margin-top: 2px; }
+  #server-banner { display: none; padding: 8px 14px; font-size: 12px; font-weight: 600; border-bottom: 1px solid var(--border); }
+  #server-banner.show { display: block; }
+  #server-banner.warn { background: rgba(227,179,65,.15); color: var(--warn); }
+  #server-banner.error { background: rgba(248,81,73,.15); color: var(--error); }
+  #server-banner.ok { background: rgba(63,185,80,.15); color: var(--ok); }
+  .card.clickable { cursor: pointer; }
+  #server-details { display: none; margin: -6px 0 14px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; font-size: 12px; }
+  #server-details.show { display: block; }
+  #server-details table { width: 100%; border-collapse: collapse; }
+  #server-details td { padding: 3px 8px 3px 0; border-bottom: 1px solid var(--border); color: var(--muted); }
+  #server-details td:first-child { color: var(--text); white-space: nowrap; }
   .value.ok { color: var(--ok); } .value.warn { color: var(--warn); } .value.error { color: var(--error); } .value.idle { color: var(--muted); }
 
   .filters { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; align-items: center; }
@@ -155,7 +166,9 @@
   <h1>HeySasa</h1>
   <div class="spacer"></div>
   <div class="errbadge" id="err-badge">⚠ <span id="err-count">0</span> errors</div>
+  <a class="btn" href="/admin">Admin</a>
 </header>
+<div id="server-banner"></div>
 
 <nav class="tabs">
   <button data-tab="live" class="active">Live</button>
@@ -168,6 +181,7 @@
 
 <div class="tab active" id="tab-live">
   <div class="strip">
+    <div class="card clickable" id="server-card" title="Show restart history"><div class="label">Server</div><div class="value idle" id="s-server">—</div><div class="sub" id="s-server-sub"></div></div>
     <div class="card"><div class="label">Evolution</div><div class="value idle" id="s-evolution">—</div></div>
     <div class="card"><div class="label">Follow-up engine</div><div class="value idle" id="s-engine">—</div></div>
     <div class="card"><div class="label">Analysis</div><div class="value idle" id="s-analysis">—</div></div>
@@ -176,6 +190,7 @@
     <div class="card"><div class="label">Queue failed</div><div class="value idle" id="s-failed">—</div></div>
     <div class="card"><div class="label">Events seen</div><div class="value idle" id="s-events">0</div></div>
   </div>
+  <div id="server-details"></div>
   <div class="filters">
     <span class="chip active" data-level="">all</span>
     <span class="chip" data-level="error">error</span>
@@ -433,6 +448,7 @@ function boot() {
   if (booted) return;
   booted = true;
   connect();
+  setTimeout(() => refreshServer(), 0);   // defined further down the page
   refreshSummary();
   checkEvolution();
   loadBusinesses();
@@ -956,6 +972,110 @@ document.getElementById('resync-btn').onclick = async () => {
 };
 
 boot();
+
+// ─── Server card: last restart, uptime, and "restarting now" ────────────────
+// Polls /debug/api/server (no database) every 5 s while the page is visible, every 2 s while a restart is under way.
+// The server cannot answer while it is restarting, so a failed poll is itself the "restarting" signal.
+const serverWatch = { lastStartedAt: null, failures: 0, timer: null, data: null, restartingSince: null, cameBackAt: 0 };
+
+function fmtAgo(iso) {
+  if (!iso) return '—';
+  const s = Math.max(0, Math.round((Date.now() - Date.parse(iso)) / 1000));
+  if (s < 60) return `${s}s ago`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m ago`;
+  return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h ago`;
+}
+function fmtUptime(sec) {
+  if (sec == null) return '—';
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  return d ? `${d}d ${h}h` : h ? `${h}h ${m}m` : `${m}m ${sec % 60}s`;
+}
+function fmtTime(iso) {
+  return iso ? new Date(iso).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '—';
+}
+const END_LABEL = { crash: 'crashed', crash_or_kill: 'crashed or was killed', 'stopped (SIGTERM)': 'restarted cleanly', 'stopped (SIGINT)': 'stopped cleanly' };
+
+function setServerBanner(kind, text) {
+  const el = document.getElementById('server-banner');
+  el.className = text ? `show ${kind}` : '';
+  el.textContent = text || '';
+}
+
+function renderServer() {
+  const d = serverWatch.data;
+  const v = document.getElementById('s-server');
+  const sub = document.getElementById('s-server-sub');
+  const deploy = d?.deploy;
+
+  if (serverWatch.failures > 0) {
+    v.textContent = 'restarting…';
+    v.className = 'value warn';
+    sub.textContent = `not answering for ${fmtAgo(serverWatch.restartingSince).replace(' ago', '')}`;
+    const long = Date.now() - Date.parse(serverWatch.restartingSince) > 90_000;
+    setServerBanner(long ? 'error' : 'warn', long
+      ? `⚠ The server has not answered for ${fmtAgo(serverWatch.restartingSince).replace(' ago', '')}. It may be down, not just restarting.`
+      : '⟳ The server is restarting. This page will reconnect by itself.');
+    return;
+  }
+  if (!d) return;
+
+  if (deploy?.inProgress) {
+    v.textContent = deploy.state === 'restarting' ? 'restarting…' : 'updating…';
+    v.className = 'value warn';
+    setServerBanner('warn', `⟳ Deploying ${deploy.to || 'new code'}: ${deploy.message || deploy.state} (started ${fmtAgo(deploy.at)})`);
+  } else if (deploy?.state === 'failed' || deploy?.state === 'stalled') {
+    v.textContent = `up ${fmtUptime(d.uptimeSec)}`;
+    v.className = 'value error';
+    setServerBanner('error', `⚠ Last deploy ${deploy.state} ${fmtAgo(deploy.at)}: ${deploy.message || ''}. The server is still running ${d.commit}.`);
+  } else {
+    v.textContent = `up ${fmtUptime(d.uptimeSec)}`;
+    v.className = 'value ok';
+    if (Date.now() - serverWatch.cameBackAt < 30_000) setServerBanner('ok', `✓ Server is back. Restarted at ${fmtTime(d.startedAt)} on ${d.commit}.`);
+    else setServerBanner('', '');
+  }
+  sub.textContent = `last restart ${fmtAgo(d.startedAt)} · ${d.commit}`;
+
+  const details = document.getElementById('server-details');
+  if (details.classList.contains('show')) {
+    const prev = d.previous ? `${fmtTime(d.previous.stoppedAt || d.previous.startedAt)}: ${END_LABEL[d.previous.endedBy] || d.previous.endedBy || 'unknown'}` : 'no earlier start recorded';
+    const rows = (d.recentStarts || []).map((s) =>
+      `<tr><td>${fmtTime(s.startedAt)}</td><td>${s.commit || ''}</td><td>${s.stoppedAt ? (END_LABEL[s.endedBy] || s.endedBy) + ' ' + fmtTime(s.stoppedAt) : (s.endedBy ? END_LABEL[s.endedBy] || s.endedBy : (s.startedAt === d.startedAt ? 'running now' : ''))}</td></tr>`).join('');
+    const eng = d.engine || {};
+    details.innerHTML = `
+      <div style="margin-bottom:6px"><b>Started</b> ${fmtTime(d.startedAt)} (${fmtAgo(d.startedAt)}), pid ${d.pid}, Node ${d.node}, commit ${d.commit}.
+      Restarts in the last 24 h: <b>${d.restartsLast24h}</b>. Previous run ended: ${prev}.</div>
+      <div style="margin-bottom:6px"><b>Follow-up engine</b> ${eng.running ? 'running' : 'NOT running'} since ${fmtTime(eng.startedAt)}; restarted ${eng.restarts ?? 0} time(s) since the server started${eng.lastExit ? `, last exit ${fmtTime(eng.lastExit.at)} (code ${eng.lastExit.code}${eng.lastExit.signal ? ', ' + eng.lastExit.signal : ''})` : ''}.</div>
+      <div style="margin-bottom:6px"><b>Last deploy</b> ${deploy ? `${deploy.state} ${fmtAgo(deploy.at)}${deploy.from ? ` (${deploy.from} → ${deploy.to})` : ''}${deploy.message ? ': ' + deploy.message : ''}` : 'none recorded yet'}</div>
+      <table><tr><td><b>Start</b></td><td><b>Commit</b></td><td><b>How it ended</b></td></tr>${rows}</table>`;
+  }
+}
+
+async function refreshServer() {
+  clearTimeout(serverWatch.timer);
+  try {
+    const res = await fetch(debugUrl('/debug/api/server'), { headers: debugHeaders(), cache: 'no-store' });
+    if (res.status === 401 || res.status === 403) return;   // token problem: the gate handles that
+    const d = await readJsonResponse(res);
+    if (!res.ok || !d?.ok) throw new Error(`status ${res.status}`);
+    if (serverWatch.failures > 0 || (serverWatch.lastStartedAt && serverWatch.lastStartedAt !== d.startedAt)) serverWatch.cameBackAt = Date.now();
+    serverWatch.failures = 0;
+    serverWatch.restartingSince = null;
+    serverWatch.lastStartedAt = d.startedAt;
+    serverWatch.data = d;
+  } catch {
+    if (!serverWatch.failures) serverWatch.restartingSince = new Date().toISOString();
+    serverWatch.failures += 1;
+  }
+  renderServer();
+  const busy = serverWatch.failures > 0 || serverWatch.data?.deploy?.inProgress;
+  const tick = () => { if (document.hidden) serverWatch.timer = setTimeout(tick, 5000); else refreshServer(); };
+  serverWatch.timer = setTimeout(tick, busy ? 2000 : 5000);
+}
+document.getElementById('server-card').onclick = () => {
+  document.getElementById('server-details').classList.toggle('show');
+  renderServer();
+};
 </script>
 </body>
 </html>

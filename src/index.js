@@ -20,6 +20,7 @@ import {
 } from './services/webhookHandler.js';
 import { attachDebugClient, debugLog, logEvent, queryLogs, getStreamClientCount } from './services/debugConsole.js';
 import { requireDebugToken } from './middleware/debugAuth.js';
+import { createServerStatus } from './services/serverStatus.js';
 import { createAdminRouter } from './adminRoutes.js';
 import { startAlerts } from './services/alerts.js';
 // Disabled: the reconciler needs readEvolutionState/withInstanceLock/handleConfirmedDisconnect({info,...}),
@@ -84,6 +85,12 @@ app.use(express.json({ limit: '50mb' }));
 // and /debug.html 404s with no error anywhere. An absolute path derived
 // from this file's own location can never be wrong.
 const PUBLIC_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '../public');
+// Opening https://api.heysasa.co.ke in a browser lands on the admin page. Only a browser page load (it asks for HTML
+// first) is redirected: API clients, health checks and fetch() calls asking for JSON get the same answer as before.
+app.get('/', (req, res, next) => {
+    if (req.accepts(['json', 'html']) === 'html') return res.redirect(302, '/admin');
+    return next();
+});
 app.use(express.static(PUBLIC_DIR));
 
 // ─── Public landing-page endpoints ─────────────────────────────────────────
@@ -115,6 +122,7 @@ const analysisRuns = new Map();
 const analysisKey = (businessId, accountId) => `${businessId}|${accountId || ''}`;
 const firstAnalysis = () => analysisRuns.values().next().value || null;
 let followupProcess = null;
+const engineRuns = { startedAt: null, starts: 0, lastExit: null };
 let shuttingDown = false;
 const followupPort = process.env.FOLLOWUP_ENGINE_PORT || '3001';
 
@@ -187,6 +195,8 @@ function startFollowupEngine() {
         stdio: ['ignore', 'pipe', 'pipe'],
     });
 
+    engineRuns.startedAt = new Date().toISOString();
+    engineRuns.starts += 1;
     pipeFollowupOutput(followupProcess.stdout, 'info');
     pipeFollowupOutput(followupProcess.stderr, 'error');
     followupProcess.on('error', (error) => {
@@ -200,6 +210,7 @@ function startFollowupEngine() {
             details: { code, signal },
         });
         followupProcess = null;
+        engineRuns.lastExit = { at: new Date().toISOString(), code, signal };
         // A service meant to run forever that exits on its own is worth
         // restarting rather than leaving the site with no follow-ups —
         // but not while we're intentionally shutting the whole app down.
@@ -219,15 +230,26 @@ function stopProcesses() {
     analysisRuns.clear();
 }
 
+// ─── Restart history (debug console "Server" card) ──────────────────────────
+// Kept next to the code in .runtime/ (git-ignored) so it survives restarts and deploys.
+const serverStatus = createServerStatus({
+    file: process.env.SERVER_STATUS_FILE || path.join(fileURLToPath(new URL('../', import.meta.url)), '.runtime', 'server-starts.json'),
+    deployStateFile: process.env.DEPLOY_STATE_FILE || '/root/heysasa-deploy-state.json',
+    commit: currentGitCommit(),
+});
+serverStatus.recordStart();
+
 // ─── Crash visibility ───────────────────────────────────────────────────────
 // Previously nothing caught these — a crash just vanished, pm2 restarted
 // the process, and there was no record of what happened. Now it's logged
 // (and, once persisted, survives the restart) before the process exits.
 process.on('unhandledRejection', (reason) => {
+    serverStatus.recordStop('crash');
     logEvent({ level: 'error', area: 'system', event: 'crash.unhandled_rejection', message: reason?.message || String(reason), details: { error: reason } });
     setTimeout(() => process.exit(1), 500); // give the log writer a moment to flush
 });
 process.on('uncaughtException', (error) => {
+    serverStatus.recordStop('crash');
     logEvent({ level: 'error', area: 'system', event: 'crash.uncaught_exception', message: error?.message || String(error), details: { error } });
     setTimeout(() => process.exit(1), 500);
 });
@@ -399,6 +421,18 @@ app.get('/debug/businesses', requireDebugToken, async (_req, res) => {
 
     res.json({ ok: true, businesses });
 });
+
+// Light (no database): the debug console polls it every few seconds to show the last restart and "restarting now".
+app.get('/debug/api/server', requireDebugToken, (_req, res) => res.json({
+    ...serverStatus.snapshot(),
+    engine: {
+        running: !!followupProcess && !followupProcess.killed,
+        pid: followupProcess?.pid ?? null,
+        startedAt: engineRuns.startedAt,
+        restarts: Math.max(0, engineRuns.starts - 1),
+        lastExit: engineRuns.lastExit,
+    },
+}));
 
 app.get('/debug/followup/status', requireDebugToken, (_req, res) => res.json({
     running: !!followupProcess && !followupProcess.killed,
@@ -966,5 +1000,11 @@ app.listen(PORT, () => {
     handoff.start();                // sends the WhatsApp alert for each new handoff
 });
 
-process.once('SIGINT', stopProcesses);
-process.once('SIGTERM', stopProcesses);
+// Stop the children, then exit. Without the exit the HTTP server kept running until pm2 gave up and sent SIGKILL.
+function shutdown(signal) {
+    serverStatus.recordStop(`stopped (${signal})`);
+    stopProcesses();
+    setTimeout(() => process.exit(0), 300).unref();
+}
+process.once('SIGINT', () => shutdown('SIGINT'));
+process.once('SIGTERM', () => shutdown('SIGTERM'));
