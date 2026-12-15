@@ -54,8 +54,13 @@ export function buildSetupDeps() {
         store: {
             async get(businessId, accountId = null) {
                 const query = supabase.from('business_setup').select('*').eq('business_id', businessId);
-                const { data } = await (accountId ? query.eq('account_id', accountId) : query).limit(1).maybeSingle();
-                return data || null;
+                if (accountId) {
+                    const { data } = await query.eq('account_id', accountId).limit(1).maybeSingle();
+                    return data || null;
+                }
+                // No account: the business-level row, or else the most recently active account's row (business-wide view).
+                const { data } = await query.order('updated_at', { ascending: false }).limit(20);
+                return (data || []).find((r) => !r.account_id) || data?.[0] || null;
             },
             async upsert(businessId, patch, accountId = null) {
                 const row = { business_id: businessId, ...(accountId ? { account_id: accountId } : {}), ...patch, updated_at: new Date().toISOString() };
