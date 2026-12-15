@@ -73,6 +73,52 @@ export async function healDemotedSessions(supabase) {
   }
 }
 
+// Sweep for rows that say 'connected' while the number is really gone, without waiting for a send to fail.
+// This is what bit us after the December 2026 server move: Evolution was rebuilt empty, but whatsapp_sessions
+// (and through its trigger, accounts) still said 'connected', so the app showed live numbers that could not send.
+// Cheap: one connectionState call per connected number every RECONCILE_EVERY_MS. Careful:
+//   - 'missing' (Evolution has no such instance) is unambiguous: marked disconnected at once.
+//   - 'close' must be seen on two sweeps in a row (a reconnect in progress is not a disconnect).
+//   - 'unknown' (Evolution down, slow, wrong key) never changes anything, so an outage can't disconnect everyone.
+// The row goes to 'disconnected', which the whatsapp_sessions_sync_account trigger carries to accounts.status,
+// and the owner reconnects with a QR as usual. Returns the number of rows changed.
+const RECONCILE_EVERY_MS = 10 * 60_000
+let lastReconcileAt = 0
+const closeStrikes = new Map()     // instance -> consecutive 'close' sweeps
+
+export async function reconcileConnectedSessions(supabase, { now = Date.now(), readState = readInstanceState } = {}) {
+  if (now - lastReconcileAt < RECONCILE_EVERY_MS) return 0
+  lastReconcileAt = now
+  const { data: rows, error } = await supabase.from('whatsapp_sessions')
+    .select('id, business_id, instance_name').eq('status', 'connected').limit(1000)
+  if (error || !rows?.length) return 0
+  let changed = 0
+  for (const row of rows) {
+    if (!row.instance_name) continue
+    const state = await readState(row.instance_name)
+    lastCheck.set(row.instance_name, { at: now, state })
+    let reason = null
+    if (state === 'missing') reason = 'missing'
+    else if (state === 'close') {
+      const strikes = (closeStrikes.get(row.instance_name) || 0) + 1
+      closeStrikes.set(row.instance_name, strikes)
+      if (strikes >= 2) reason = 'close'
+    } else closeStrikes.delete(row.instance_name)
+    if (!reason) continue
+    const { data: updated, error: updateError } = await supabase.from('whatsapp_sessions')
+      .update({ status: 'disconnected', updated_at: new Date(now).toISOString() })
+      .eq('id', row.id).eq('status', 'connected').select('id')
+    if (updateError || !updated?.length) continue
+    closeStrikes.delete(row.instance_name)
+    demoted.delete(row.instance_name)
+    changed += 1
+    log('warn', 'connection', 'connection.session_reconciled',
+      `Evolution says ${row.instance_name} is ${reason === 'missing' ? 'gone' : 'closed'}; marked it disconnected so the owner reconnects`,
+      { business_id: row.business_id, details: { instance: row.instance_name, evolutionState: state } })
+  }
+  return changed
+}
+
 export function _resetInstanceHealthForTests() {
-  lastCheck.clear(); demoted.clear()
+  lastCheck.clear(); demoted.clear(); closeStrikes.clear(); lastReconcileAt = 0
 }
