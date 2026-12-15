@@ -29,3 +29,19 @@ export function requireDebugToken(req, res, next) {
 }
 
 export default requireDebugToken;
+
+// The daily health check only needs to READ the health report, so it gets its own token (HEALTH_REPORT_TOKEN)
+// that opens nothing else. DEBUG_TOKEN also works, so the console can show the report.
+export function requireHealthToken(req, res, next) {
+    const healthToken = process.env.HEALTH_REPORT_TOKEN?.trim();
+    if (healthToken) {
+        const raw = req.headers['x-health-token'];
+        const provided = (Array.isArray(raw) ? raw[0] : raw)?.trim();
+        if (provided && provided === healthToken) return next();
+    }
+    if (isDebugTokenValid(req)) return next();
+    if (!healthToken && !process.env.DEBUG_TOKEN) {
+        return res.status(503).json({ ok: false, error: 'health_token_not_configured' });
+    }
+    return res.status(401).json({ ok: false, error: 'invalid_health_token' });
+}

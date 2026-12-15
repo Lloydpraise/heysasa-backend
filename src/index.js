@@ -18,8 +18,10 @@ import {
     resolveBusinessId,
     resolveWebhookContext,
 } from './services/webhookHandler.js';
-import { attachDebugClient, debugLog, logEvent, queryLogs, getStreamClientCount } from './services/debugConsole.js';
-import { requireDebugToken } from './middleware/debugAuth.js';
+import { attachDebugClient, debugLog, logEvent, queryLogs, getStreamClientCount, onEvent } from './services/debugConsole.js';
+import { createHealthDigest } from './services/healthDigest.js';
+import { buildHealthReport, renderHealthMarkdown } from './services/healthReport.js';
+import { requireDebugToken, requireHealthToken } from './middleware/debugAuth.js';
 import { createServerStatus } from './services/serverStatus.js';
 import { createAdminRouter } from './adminRoutes.js';
 import { startAlerts } from './services/alerts.js';
@@ -239,6 +241,14 @@ const serverStatus = createServerStatus({
 });
 serverStatus.recordStart();
 
+// ─── Health digest (daily health check) ─────────────────────────────────────
+// Rolling 7-day counters of errors, Supabase load and server resources, kept in .runtime/ on this server, never in
+// Supabase. Read by GET /debug/api/health-report.
+const healthDigest = createHealthDigest({
+    file: process.env.HEALTH_DIGEST_FILE || path.join(fileURLToPath(new URL('../', import.meta.url)), '.runtime', 'health-digest.json'),
+});
+healthDigest.start({ onEvent });
+
 // ─── Crash visibility ───────────────────────────────────────────────────────
 // Previously nothing caught these — a crash just vanished, pm2 restarted
 // the process, and there was no record of what happened. Now it's logged
@@ -246,11 +256,13 @@ serverStatus.recordStart();
 process.on('unhandledRejection', (reason) => {
     serverStatus.recordStop('crash');
     logEvent({ level: 'error', area: 'system', event: 'crash.unhandled_rejection', message: reason?.message || String(reason), details: { error: reason } });
+    healthDigest.save();
     setTimeout(() => process.exit(1), 500); // give the log writer a moment to flush
 });
 process.on('uncaughtException', (error) => {
     serverStatus.recordStop('crash');
     logEvent({ level: 'error', area: 'system', event: 'crash.uncaught_exception', message: error?.message || String(error), details: { error } });
+    healthDigest.save();
     setTimeout(() => process.exit(1), 500);
 });
 
@@ -777,6 +789,61 @@ app.get('/debug/api/summary', requireDebugToken, async (_req, res) => {
     });
 });
 
+// ─── Daily health report ────────────────────────────────────────────────────
+// One small answer to "what broke, and is the database under strain?" for the daily Claude check.
+// ?hours=24 (1-168), ?format=md for Markdown. Auth: x-health-token (HEALTH_REPORT_TOKEN, read-only) or DEBUG_TOKEN.
+app.get('/debug/api/health-report', requireHealthToken, async (req, res) => {
+    const hours = Math.max(1, Math.min(168, Number(req.query.hours) || 24));
+    const report = await buildHealthReport({
+        digest: healthDigest,
+        hours,
+        checks: {
+            server: () => serverStatus.snapshot(),
+            engine: () => ({
+                running: !!followupProcess && !followupProcess.killed,
+                restarts: Math.max(0, engineRuns.starts - 1),
+                startedAt: engineRuns.startedAt,
+                lastExit: engineRuns.lastExit,
+            }),
+            openai: () => getCombinedOpenAIStatus(),
+            evolution: async () => {
+                const started = Date.now();
+                const r = await fetch(EVOLUTION_URL, { headers: EVOLUTION_API_KEY ? { apikey: EVOLUTION_API_KEY } : {} });
+                return { ok: r.ok, status: r.status, durationMs: Date.now() - started };
+            },
+            queue: async () => {
+                const hourAgo = new Date(Date.now() - 3600_000).toISOString();
+                const count = (q) => q.then((r) => { if (r.error) throw new Error(r.error.message); return r.count ?? 0; });
+                const [pending, failed, overdueReady] = await Promise.all([
+                    count(supabase.from('follow_up_queue').select('id', { count: 'exact', head: true }).eq('status', 'pending')),
+                    count(supabase.from('follow_up_queue').select('id', { count: 'exact', head: true }).eq('status', 'failed')),
+                    count(supabase.from('follow_up_queue').select('id', { count: 'exact', head: true }).eq('status', 'ready_to_send').lt('scheduled_at', hourAgo)),
+                ]);
+                return { pending, failed, overdueReady };
+            },
+            sessions: async () => {
+                const { data, error } = await supabase.from('whatsapp_sessions').select('instance_name, status');
+                if (error) throw new Error(error.message);
+                const byStatus = {};
+                for (const s of data || []) byStatus[s.status || 'unknown'] = (byStatus[s.status || 'unknown'] || 0) + 1;
+                return { byStatus, notConnected: (data || []).filter((s) => s.status !== 'connected') };
+            },
+            dbSnapshot: async () => {
+                const { data, error } = await supabase.rpc('health_db_snapshot');
+                if (error) {
+                    if (error.code === 'PGRST202' || /could not find the function/i.test(error.message)) return { missingFunction: true };
+                    throw new Error(error.message);
+                }
+                return data;
+            },
+        },
+    });
+    if (req.query.format === 'md' || req.query.format === 'markdown') {
+        return res.type('text/markdown; charset=utf-8').send(renderHealthMarkdown(report));
+    }
+    res.json(report);
+});
+
 app.get('/debug/api/logs', requireDebugToken, async (req, res) => {
     const { from, to, area, level, business, q, limit } = req.query;
     const result = await queryLogs({ from, to, area, level, business, q, limit: limit ? Number(limit) : undefined });
@@ -1003,8 +1070,9 @@ app.listen(PORT, () => {
 // Stop the children, then exit. Without the exit the HTTP server kept running until pm2 gave up and sent SIGKILL.
 function shutdown(signal) {
     serverStatus.recordStop(`stopped (${signal})`);
+    healthDigest.stop();
     stopProcesses();
     setTimeout(() => process.exit(0), 300).unref();
 }
 process.once('SIGINT', () => shutdown('SIGINT'));
-process.once('SIGTERM', () => shutdown('SIGTERM'));
+process.once('SIGTERM', () => shutdown('SIGTERM'));
