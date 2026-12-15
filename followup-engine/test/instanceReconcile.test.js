@@ -4,8 +4,7 @@ import { reconcileConnectedSessions, _resetInstanceHealthForTests } from '../src
 
 // Tiny stand-in for the two supabase calls the sweep makes.
 function fakeDb(rows) {
-  const updates = []
-  const db = {
+  return {
     from: () => {
       let mode = 'select'; let patch = null; const filters = {}
       const q = {
@@ -16,53 +15,62 @@ function fakeDb(rows) {
         then: (resolve) => {
           if (mode !== 'update') return resolve({ data: [], error: null })
           const row = rows.find((r) => r.id === filters.id && r.status === filters.status)
-          if (row) { Object.assign(row, patch); updates.push(row.id) }
+          if (row) Object.assign(row, patch)
           return resolve({ data: row ? [{ id: row.id }] : [], error: null })
         },
       }
       return q
     },
   }
-  return { db, updates }
 }
 
 const MIN = 60_000
+const T0 = 10_000_000
 
-test('an instance Evolution no longer has is marked disconnected on the first sweep', async () => {
+test('a number Evolution no longer has is disconnected only after a second look 1 minute later', async () => {
   _resetInstanceHealthForTests()
   const rows = [{ id: 'a', business_id: 'b1', instance_name: 'gone', status: 'connected' },
                 { id: 'c', business_id: 'b2', instance_name: 'live', status: 'connected' }]
-  const { db } = fakeDb(rows)
-  const n = await reconcileConnectedSessions(db, { now: 1_000_000, readState: async (i) => (i === 'gone' ? 'missing' : 'open') })
-  assert.equal(n, 1)
+  const db = fakeDb(rows)
+  const readState = async (i) => (i === 'gone' ? 'missing' : 'open')
+  assert.equal(await reconcileConnectedSessions(db, { now: T0, readState }), 0, 'first sweep only suspects')
+  assert.equal(rows[0].status, 'connected')
+  assert.equal(await reconcileConnectedSessions(db, { now: T0 + 30_000, readState }), 0, 'not yet a minute')
+  assert.equal(await reconcileConnectedSessions(db, { now: T0 + MIN, readState }), 1)
   assert.equal(rows[0].status, 'disconnected')
   assert.equal(rows[1].status, 'connected')
 })
 
-test("'close' needs two sweeps in a row; a reconnect in between resets it", async () => {
+test('a blip (internet down, then back) never disconnects: the recheck clears the suspect', async () => {
   _resetInstanceHealthForTests()
   const rows = [{ id: 'a', business_id: 'b', instance_name: 'x', status: 'connected' }]
-  const { db } = fakeDb(rows)
-  const states = ['close', 'open', 'close', 'close']
-  let t = 1_000_000
-  for (const s of states) { await reconcileConnectedSessions(db, { now: t, readState: async () => s }); t += 11 * MIN }
-  assert.equal(rows[0].status, 'disconnected', 'two closes in a row')
-  _resetInstanceHealthForTests()
-  rows[0].status = 'connected'
-  t = 1_000_000
-  for (const s of ['close', 'open', 'close']) { await reconcileConnectedSessions(db, { now: t, readState: async () => s }); t += 11 * MIN }
-  assert.equal(rows[0].status, 'connected', 'never two in a row')
+  const db = fakeDb(rows)
+  await reconcileConnectedSessions(db, { now: T0, readState: async () => 'close' })
+  await reconcileConnectedSessions(db, { now: T0 + MIN, readState: async () => 'open' })
+  assert.equal(rows[0].status, 'connected')
+  // and the next sweep starts from scratch
+  await reconcileConnectedSessions(db, { now: T0 + 11 * MIN, readState: async () => 'close' })
+  assert.equal(rows[0].status, 'connected', 'one bad answer is never enough')
 })
 
-test('Evolution down (unknown) never disconnects anything, and sweeps are 10 minutes apart', async () => {
+test('Evolution unreachable (unknown) never disconnects anything, and sweeps are 10 minutes apart', async () => {
   _resetInstanceHealthForTests()
   const rows = [{ id: 'a', business_id: 'b', instance_name: 'x', status: 'connected' }]
-  const { db } = fakeDb(rows)
+  const db = fakeDb(rows)
   let calls = 0
   const readState = async () => { calls += 1; return 'unknown' }
-  await reconcileConnectedSessions(db, { now: 1_000_000, readState })
-  await reconcileConnectedSessions(db, { now: 1_000_000 + 5 * MIN, readState })
+  await reconcileConnectedSessions(db, { now: T0, readState })
+  await reconcileConnectedSessions(db, { now: T0 + 5 * MIN, readState })
   assert.equal(calls, 1, 'second call inside 10 minutes is skipped')
-  for (let i = 1; i <= 5; i++) await reconcileConnectedSessions(db, { now: 1_000_000 + i * 11 * MIN, readState })
+  for (let i = 1; i <= 5; i++) await reconcileConnectedSessions(db, { now: T0 + i * 11 * MIN, readState })
+  assert.equal(rows[0].status, 'connected')
+})
+
+test('gone on the sweep but unreachable on the recheck: left alone', async () => {
+  _resetInstanceHealthForTests()
+  const rows = [{ id: 'a', business_id: 'b', instance_name: 'x', status: 'connected' }]
+  const db = fakeDb(rows)
+  await reconcileConnectedSessions(db, { now: T0, readState: async () => 'missing' })
+  await reconcileConnectedSessions(db, { now: T0 + MIN, readState: async () => 'unknown' })
   assert.equal(rows[0].status, 'connected')
 })

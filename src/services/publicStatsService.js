@@ -5,7 +5,7 @@ import { getWaitlistCount } from './waitlistService.js';
 // real count against real tables — nothing is estimated or padded. If a
 // query fails, that counter falls back to null and the frontend should
 // show its last-known value rather than a scary zero.
-const CACHE_MS = 30_000;
+const CACHE_MS = 10 * 60_000; // landing-page counters: the messages count is a slow join (db.slow every 30 s before)
 let cache = null;
 let cacheAt = 0;
 
