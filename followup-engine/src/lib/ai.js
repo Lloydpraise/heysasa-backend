@@ -1,4 +1,5 @@
 import { OPENAI_KEY, OPENAI_MODEL } from '../config.js'
+import { resolveTextModel, chatCompletionParams } from './openaiModels.js'
 import { getBotConfig } from './db.js'
 import { billAiUsage } from './billing.js'
 import { supabase as billingClient } from '../supabaseClient.js'
@@ -27,10 +28,10 @@ export async function callOpenAI(options) {
     log('warn', 'ai', 'ai.paused', state.message || 'OpenAI Unavailable', { details: { purpose: options.purpose ?? null, status: state.status } })
     return null
   }
+  const model = resolveTextModel(options.model ?? OPENAI_MODEL)
   const body = {
-    model: options.model ?? OPENAI_MODEL,
-    temperature: options.temperature ?? 0.7,
-    max_tokens: options.maxTokens ?? 500,
+    model,
+    ...chatCompletionParams(model, { temperature: options.temperature ?? 0.7, maxTokens: options.maxTokens ?? 500 }),
     messages: [
       { role: 'system', content: options.systemPrompt },
       // options.images (URLs or data: URLs) lets a job look at a picture, e.g. the Follow-up AI reading an ad's image.

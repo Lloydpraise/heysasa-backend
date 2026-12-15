@@ -24,6 +24,7 @@ import {
     shouldPauseOpenAIRequest,
 } from './src/services/openAiGate.js';
 import { AI_PROMPT_CATALOG } from './src/aiPromptCatalog.js';
+import { resolveTextModel, chatCompletionParams } from './followup-engine/src/lib/openaiModels.js';
 import { getAiPromptConfig } from './src/services/aiPromptConfig.js';
 import { runProductDiscovery, AlreadyRunningError } from './src/services/productDiscoveryRunner.js';
 import { formatCatalogForPrompt, groundNlpProducts, imageKeyFor } from './src/productDiscovery.js';
@@ -60,10 +61,10 @@ let ACCOUNT_ID = requestedAnalysisConfig.accountId || process.env.ACCOUNT_ID || 
 // Narrows a query on an account-scoped table to this run's account.
 const onAccount = (query) => (ACCOUNT_ID ? query.eq('account_id', ACCOUNT_ID) : query);
 
-const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4.1-mini';
+const OPENAI_MODEL = resolveTextModel(process.env.OPENAI_MODEL);
 // The personal/business decision feeds everything downstream, so it can be
 // given a stronger model than the bulk analysis without touching anything else.
-const CLASSIFY_MODEL = process.env.OPENAI_CLASSIFY_MODEL || OPENAI_MODEL;
+const CLASSIFY_MODEL = resolveTextModel(process.env.OPENAI_CLASSIFY_MODEL || OPENAI_MODEL);
 // Re-classify and re-analyse everyone, even contacts already done at the current version.
 const FORCE = requestedAnalysisConfig.force === true || process.env.FORCE_REANALYZE === '1';
 
@@ -717,7 +718,7 @@ async function callOpenAiJson({ model, system, user, maxTokens, promptId = null,
     let lastError;
     const promptConfig = promptId ? await getAiPromptConfig(supabase, promptId) : null;
     const resolvedSystem = promptConfig?.prompt ?? system;
-    const resolvedModel = promptConfig?.model ?? model;
+    const resolvedModel = resolveTextModel(promptConfig?.model ?? model);
     const resolvedMaxTokens = promptConfig?.max_tokens ?? maxTokens;
     const resolvedTemperature = promptConfig?.temperature ?? 0.1;
     if (shouldPauseOpenAIRequest()) {
@@ -744,8 +745,7 @@ async function callOpenAiJson({ model, system, user, maxTokens, promptId = null,
                 signal:  AbortSignal.timeout(60000),
                 body: JSON.stringify({
                     model: resolvedModel,
-                    max_tokens: resolvedMaxTokens,
-                    temperature: resolvedTemperature,
+                    ...chatCompletionParams(resolvedModel, { temperature: resolvedTemperature, maxTokens: resolvedMaxTokens }),
                     response_format: { type: 'json_object' },
                     ...(cacheKey ? { prompt_cache_key: String(cacheKey).slice(0, 64) } : {}),
                     messages: [

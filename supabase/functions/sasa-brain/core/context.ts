@@ -34,7 +34,8 @@ export function readSettings(raw: Record<string, unknown> | null | undefined) {
     settleMs: clamp(s.settle_ms, 0, 15_000, 0),   // no waiting for a burst: the AI starts at once. A business can still ask for a wait with settle_ms.
     holdingAfterMs: clamp(s.holding_after_ms, 0, 60_000, 9_000),
     maxRounds: clamp(s.max_rounds, 2, 10, 6),
-    holdingModel: typeof s.holding_model === 'string' && s.holding_model ? s.holding_model : 'gpt-4.1-mini',
+    // gpt-4.1 / gpt-4o are being retired by OpenAI: an old saved holding_model falls back to gpt-6-luna.
+    holdingModel: typeof s.holding_model === 'string' && s.holding_model && !/^gpt-4/.test(s.holding_model) ? s.holding_model : 'gpt-6-luna',
   };
 }
 

@@ -215,8 +215,10 @@ export async function checkOpenAIAvailability({ force = false } = {}) {
       },
       signal: AbortSignal.timeout(20000),
       body: JSON.stringify({
-        model: 'gpt-4.1-mini',
-        max_tokens: 8,
+        // gpt-6-luna (see followup-engine/src/lib/openaiModels.js): reasoning off, max_completion_tokens.
+        model: 'gpt-6-luna',
+        reasoning_effort: 'none',
+        max_completion_tokens: 16,
         temperature: 0,
         messages: [
           { role: 'system', content: 'Return only JSON: {"ok":true}' },
