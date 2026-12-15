@@ -42,6 +42,10 @@
   table { width:100%; border-collapse:collapse; } th,td { text-align:left; padding:8px; border-bottom:1px solid var(--line); font-size:13px; } th { color:var(--mute); font-size:11px; text-transform:uppercase; }
   .hidden { display:none !important; }
   #login { max-width:380px; margin:12vh auto; }
+  .pw-wrap { position:relative; display:block; }
+  .pw-wrap input { padding-right:40px; }
+  .pw-eye { position:absolute; right:4px; top:50%; transform:translateY(-50%); width:32px; height:32px; display:flex; align-items:center; justify-content:center; border:0; background:none; color:var(--mute); cursor:pointer; border-radius:7px; padding:0; }
+  .pw-eye:hover, .pw-eye.on { color:var(--ink); background:var(--bg); }
 </style>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 </head>
@@ -49,7 +53,7 @@
 <div id="login" class="card hidden">
   <h1 style="font-size:17px;margin:0 0 6px">HeySasa Admin</h1>
   <p class="hint">Enter the debug token.</p>
-  <input id="tok" type="password" placeholder="debug token" autocomplete="current-password">
+  <span class="pw-wrap"><input id="tok" type="password" placeholder="debug token" autocomplete="current-password"><button type="button" class="pw-eye" aria-label="Show token" title="Show token"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button></span>
   <div style="margin-top:12px"><button class="btn primary" id="tok-go">Sign in</button></div>
   <div id="login-err" class="msg err hidden"></div>
 </div>
@@ -286,7 +290,20 @@ async function signIn(t) {
   catch (e) { sessionStorage.removeItem(KEY); $('login-err').textContent = e.message; $('login-err').classList.remove('hidden'); $('login').classList.remove('hidden'); }
 }
 $('tok-go').onclick = () => signIn($('tok').value.trim());
-$('tok').onkeydown = (e) => e.key === 'Enter' && $('tok-go').click();
+// A handler property that returns false cancels the key, so these must not return the && result (it blocked all typing).
+// Eye button next to the token box: shows or hides what was typed.
+document.querySelectorAll('.pw-eye').forEach((b) => {
+  b.onclick = () => {
+    const input = b.parentElement.querySelector('input');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    b.setAttribute('aria-label', show ? 'Hide token' : 'Show token');
+    b.title = show ? 'Hide token' : 'Show token';
+    b.classList.toggle('on', show);
+    input.focus();
+  };
+});
+$('tok').onkeydown = (e) => { if (e.key === 'Enter') $('tok-go').click(); };
 $('signout').onclick = signOut;
 
 // ── tabs ─────────────────────────────────────────────────────
@@ -485,7 +502,7 @@ async function searchLeads() {
     $('p-profile').textContent = profile ? JSON.stringify(Object.fromEntries(Object.entries(profile).filter(([k, v]) => v != null && !['source_hash', 'profile_id'].includes(k))), null, 2) : 'No profile row yet for this lead.';
   })));
 }
-$('p-q').onkeydown = (e) => e.key === 'Enter' && guard(searchLeads)();
+$('p-q').onkeydown = (e) => { if (e.key === 'Enter') guard(searchLeads)(); };
 $('p-biz').onchange = guard(searchLeads);
 $('p-rule').onchange = guard(async () => {
   $('p-steps').innerHTML = '';

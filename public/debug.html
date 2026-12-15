@@ -40,6 +40,10 @@
   #gate p { color: var(--muted); font-size: 12px; margin: 0 0 16px; }
   #gate input { width: 100%; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; color: var(--text); margin-bottom: 10px; }
   #gate button { width: 100%; background: var(--info); color: #0b0f14; border: none; border-radius: 6px; padding: 10px; font-weight: 600; cursor: pointer; }
+  #gate .pw-wrap { position: relative; display: block; margin-bottom: 10px; }
+  #gate .pw-wrap input { margin-bottom: 0; padding-right: 40px; }
+  #gate .pw-eye { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); width: 32px; height: 32px; padding: 0; display: flex; align-items: center; justify-content: center; background: none; color: var(--muted); border-radius: 6px; }
+  #gate .pw-eye:hover, #gate .pw-eye.on { color: var(--text); background: var(--surface); }
   #gate .err { color: var(--error); font-size: 12px; min-height: 16px; margin-top: 6px; }
   #app { display: none; }
   #app.show { display: block; }
@@ -153,7 +157,7 @@
   <div class="card">
     <h1>HeySasa debug</h1>
     <p>Enter the debug password to unlock the admin console.</p>
-    <input id="debug-token-input" type="password" placeholder="debug token" autocomplete="current-password">
+    <span class="pw-wrap"><input id="debug-token-input" type="password" placeholder="debug token" autocomplete="current-password"><button type="button" class="pw-eye" aria-label="Show token" title="Show token"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button></span>
     <button id="debug-gate-btn">Unlock</button>
     <div id="debug-gate-error" class="err"></div>
   </div>
@@ -1076,6 +1080,19 @@ document.getElementById('server-card').onclick = () => {
   document.getElementById('server-details').classList.toggle('show');
   renderServer();
 };
+
+// Eye button next to the token box: shows or hides what was typed.
+document.querySelectorAll('.pw-eye').forEach((b) => {
+  b.onclick = () => {
+    const input = b.parentElement.querySelector('input');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    b.setAttribute('aria-label', show ? 'Hide token' : 'Show token');
+    b.title = show ? 'Hide token' : 'Show token';
+    b.classList.toggle('on', show);
+    input.focus();
+  };
+});
 </script>
 </body>
 </html>
