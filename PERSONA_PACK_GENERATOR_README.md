@@ -35,7 +35,7 @@ All already required by `run-local.js`, nothing new to add:
 - `SUPABASE_URL`
 - `SUPABASE_SERVICE_KEY`
 - `OPENAI_API_KEY`
-- `OPENAI_MODEL` (optional, defaults to `gpt-4.1-mini`, same as the analyser)
+- `OPENAI_MODEL` (optional, defaults to `gpt-6-luna`, same as the analyser; retired gpt-4.1/4o names are moved to gpt-6-luna automatically)
 
 ## 4. How it's called
 

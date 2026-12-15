@@ -478,7 +478,7 @@ Authorization: Bearer YOUR_OPENAI_API_KEY
 Content-Type: application/json
 ```
 
-The worker uses `gpt-4o-mini`, JSON response mode, and writes usage to `ai_usage_log`.
+The worker uses `gpt-6-luna` (reasoning off), JSON response mode, and writes usage to `ai_usage_log`.
 
 ## 4. Follow-up Engine Reference
 
@@ -605,7 +605,7 @@ Authorization: Bearer YOUR_OPENAI_API_KEY
 Content-Type: application/json
 ```
 
-Default model is `gpt-4.1-mini`; requests time out after 30 seconds. The helper returns trimmed assistant text or `null`.
+Default model is `gpt-6-luna` (reasoning off; see followup-engine/src/lib/openaiModels.js); requests time out after 30 seconds. The helper returns trimmed assistant text or `null`.
 
 ### `followup-engine/src/lib/qc.js`
 

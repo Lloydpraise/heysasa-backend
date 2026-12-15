@@ -35,7 +35,7 @@ const REQUESTED_ACCOUNT_IDS = Array.isArray(requested.accountIds) ? requested.ac
   : (process.env.ACCOUNT_ID ? [process.env.ACCOUNT_ID] : []);
 const FORCE = requested.force === true || process.env.FORCE === '1';
 const DRY_RUN = requested.dryRun === true || process.argv.includes('--dry-run');
-const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4.1-mini';
+const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-6-luna';
 
 const missing = [
   !SUPABASE_URL && 'SUPABASE_URL',

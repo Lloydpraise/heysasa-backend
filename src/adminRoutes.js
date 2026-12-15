@@ -262,7 +262,7 @@ export function createAdminRouter({ getFollowupPort, isFollowupRunning }) {
         const rows = must(await supabase.from('ai_bots_config').select('bot_id, bot_name, prompt, model, temperature, max_tokens, is_active, updated_at').order('bot_id'));
         let fallbacks = {};
         let catalog = { ...AI_PROMPT_CATALOG };
-        let defaultModel = 'gpt-4.1-mini';
+        let defaultModel = 'gpt-6-luna';
         try {
             const e = await engineCall('/admin/engine/bot-fallbacks');
             fallbacks = e.fallbacks ?? {};

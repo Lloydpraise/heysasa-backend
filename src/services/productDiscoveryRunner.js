@@ -12,6 +12,7 @@ import {
   mergeObservedPrices, pickPrice, nameSimilarity, applyCategories,
 } from '../productDiscovery.js';
 import { AI_PROMPT_CATALOG } from '../aiPromptCatalog.js';
+import { resolveTextModel, chatCompletionParams } from '../../followup-engine/src/lib/openaiModels.js';
 import { getAiPromptConfig } from './aiPromptConfig.js';
 import {
   classifyOpenAIFailure, getOpenAIAvailabilityState, getOpenAICooldownMs,
@@ -74,8 +75,8 @@ export async function runProductDiscovery(ctx) {
     log = () => {}, warn = () => {}, err = () => {},
   } = ctx;
   if (!businessId) throw new Error('businessId is required');
-  const textModel = ctx.textModel || process.env.OPENAI_MODEL || 'gpt-4.1-mini';
-  const visionModel = ctx.visionModel || process.env.OPENAI_VISION_MODEL || textModel;
+  const textModel = resolveTextModel(ctx.textModel || process.env.OPENAI_MODEL);
+  const visionModel = resolveTextModel(ctx.visionModel || process.env.OPENAI_VISION_MODEL || textModel);
 
   const run = await startRun(ctx);
   const state = { cacheStats: { prompt: 0, cached: 0, calls: 0 } };
@@ -866,7 +867,7 @@ async function callOpenAiJson(ctx, state, { promptId, model, user, maxTokens, in
   log('Products', `Loading AI prompt configuration for ${promptId}.`);
   const config = await getAiPromptConfig(supabase, promptId);
   const system = config.prompt ?? AI_PROMPT_CATALOG[promptId].prompt;
-  const resolvedModel = config.model ?? model;
+  const resolvedModel = resolveTextModel(config.model ?? model);
   let lastError;
   if (shouldPauseOpenAIRequest()) {
     const message = getOpenAIAvailabilityState().message || 'OpenAI Unavailable';
@@ -896,8 +897,7 @@ async function callOpenAiJson(ctx, state, { promptId, model, user, maxTokens, in
         signal: AbortSignal.timeout(90_000),
         body: JSON.stringify({
           model: resolvedModel,
-          max_tokens: config.max_tokens ?? maxTokens,
-          temperature: config.temperature ?? 0.1,
+          ...chatCompletionParams(resolvedModel, { temperature: config.temperature ?? 0.1, maxTokens: config.max_tokens ?? maxTokens }),
           response_format: { type: 'json_object' },
           ...(cacheKey ? { prompt_cache_key: String(cacheKey).slice(0, 64) } : {}),
           messages: [{ role: 'system', content: system }, { role: 'user', content: user }],

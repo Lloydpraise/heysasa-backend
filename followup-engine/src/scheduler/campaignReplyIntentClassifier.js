@@ -99,7 +99,6 @@ export async function runCampaignReplyIntentClassifier(supabase, onlyEventId = n
       const userContent = `Message sent to the lead:\n"${stepContent}"\n\nLead's reply:\n"${candidate.content.text}"`
       const raw = await callBot(supabase, 'campaign_reply_intent_classifier', userContent, CAMPAIGN_REPLY_INTENT_FALLBACK, {
         json: true,
-        model: 'gpt-4o-mini',
         temperature: 0,
         maxTokens: 40,
         cacheKey: `reply_intent:${businessId}`,

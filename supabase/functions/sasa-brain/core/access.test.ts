@@ -54,7 +54,14 @@ test('members only reach their assigned accounts; with one it is picked for them
   assert.equal((await resolveUserAccess(d, { userId: 'member1', businessId: 'b1', accountId: B }) as any).status, 403);
   assert.deepEqual(await resolveUserAccess(d, { userId: 'member1', businessId: 'b1' }), { ok: true, accountId: A, role: 'member' });
   assert.deepEqual(await resolveUserAccess(d, { userId: 'member2', businessId: 'b1' }), { ok: false, status: 400, error: 'account_required' });
-  assert.deepEqual(await resolveUserAccess(d, { userId: 'owner', businessId: 'b1' }), { ok: false, status: 400, error: 'account_required' });
+  assert.deepEqual(await resolveUserAccess(d, { userId: 'owner', businessId: 'b1' }), { ok: false, status: 400, error: 'account_required' }, 'no primary marked');
+});
+
+test("Business wide: an owner with several numbers and none picked tests with the primary one", async () => {
+  const t = tables();
+  t.accounts = t.accounts.map((a) => ({ ...a, is_primary: a.id === B }));
+  assert.deepEqual(await resolveUserAccess(db(t), { userId: 'owner', businessId: 'b1' }), { ok: true, accountId: B, role: 'owner' });
+  assert.deepEqual(await resolveUserAccess(db(t), { userId: 'member2', businessId: 'b1' }), { ok: false, status: 400, error: 'account_required' });
 });
 
 test('a business with one account uses it; one from before accounts runs business-wide for the owner', async () => {

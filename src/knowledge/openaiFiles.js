@@ -6,11 +6,13 @@
 import {
     classifyOpenAIFailure, getOpenAICooldownMs, getOpenAIAvailabilityState, noteOpenAIRateLimited, setOpenAIUnavailable, shouldPauseOpenAIRequest,
 } from '../services/openAiGate.js';
+import { responsesParams } from '../../followup-engine/src/lib/openaiModels.js';
 
 const BASE = 'https://api.openai.com/v1';
 export const EMBEDDING_MODEL = 'text-embedding-3-small';
-export const VISION_MODEL = 'gpt-4.1-mini';
-export const SUMMARY_MODEL = 'gpt-4.1-nano';
+// gpt-4.1-mini / gpt-4.1-nano are being retired by OpenAI; see followup-engine/src/lib/openaiModels.js.
+export const VISION_MODEL = 'gpt-6-luna';
+export const SUMMARY_MODEL = 'gpt-6-luna';
 export const TRANSCRIBE_MODEL = 'gpt-4o-mini-transcribe';
 export const MAX_TRANSCRIBE_BYTES = 25 * 1024 * 1024;   // OpenAI's own limit for one transcription upload
 export const EMBED_BATCH = 64;
@@ -58,7 +60,7 @@ export function createFileAi({ apiKey, fetchFn = fetch, sleepFn = sleep, onUsage
     }
 
     const responses = async (model, content, maxOutput = 4000) => {
-        const res = await post('/responses', { model, store: false, max_output_tokens: maxOutput, input: [{ role: 'user', content }] });
+        const res = await post('/responses', { model, store: false, ...responsesParams(model, { maxOutputTokens: maxOutput }), input: [{ role: 'user', content }] });
         const u = res?.usage ?? {};
         onUsage({ model, promptTokens: u.input_tokens ?? 0, cachedTokens: u.input_tokens_details?.cached_tokens ?? 0, completionTokens: u.output_tokens ?? 0 });
         return textOf(res);

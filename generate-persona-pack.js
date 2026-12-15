@@ -14,6 +14,7 @@ import {
     shouldPauseOpenAIRequest,
 } from './src/services/openAiGate.js';
 import { AI_PROMPT_CATALOG } from './src/aiPromptCatalog.js';
+import { resolveTextModel, chatCompletionParams } from './followup-engine/src/lib/openaiModels.js';
 import { getAiPromptConfig } from './src/services/aiPromptConfig.js';
 import { billAiUsage } from './src/services/aiBilling.js';
 import {
@@ -58,7 +59,7 @@ let ACCOUNT_ID = REQUESTED_ACCOUNT_IDS.length === 1 ? REQUESTED_ACCOUNT_IDS[0] :
 const onAccount = (query) => (ACCOUNT_ID ? query.eq('account_id', ACCOUNT_ID) : query);
 const FORCE = requestedConfig.force === true || process.env.PERSONA_FORCE === 'true';
 
-const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-4.1-mini';
+const OPENAI_MODEL = resolveTextModel(process.env.OPENAI_MODEL);
 
 // ─── Thresholds — tune these as real data volume grows ─────────────────────────
 const MIN_VOICE_MESSAGES     = 100;   // counted AFTER cleaning (no amounts, acks, other-people chats, per-chat cap), so fewer but better messages than before
@@ -218,6 +219,7 @@ async function callOpenAI(systemPrompt, userPrompt, { json = true, maxTokens = 9
     systemPrompt = promptConfig?.prompt ?? systemPrompt;
     maxTokens = promptConfig?.max_tokens ?? maxTokens;
     temperature = promptConfig?.temperature ?? temperature;
+    const model = resolveTextModel(promptConfig?.model ?? OPENAI_MODEL);
     if (shouldPauseOpenAIRequest()) {
         const state = getOpenAIAvailabilityState();
         throw new FatalRunError(state.message || 'OpenAI Unavailable');
@@ -243,9 +245,8 @@ async function callOpenAI(systemPrompt, userPrompt, { json = true, maxTokens = 9
                 headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${OPENAI_KEY}` },
                 signal:  controller.signal,
                 body: JSON.stringify({
-                    model: promptConfig?.model ?? OPENAI_MODEL,
-                    max_tokens: maxTokens,
-                    temperature,
+                    model,
+                    ...chatCompletionParams(model, { temperature, maxTokens }),
                     ...(json ? { response_format: { type: 'json_object' } } : {}),
                     prompt_cache_key: `persona:${BUSINESS_ID}`.slice(0, 64),
                     messages: [
@@ -281,7 +282,7 @@ async function callOpenAI(systemPrompt, userPrompt, { json = true, maxTokens = 9
             // Billed the moment OpenAI answers (a response that later fails to parse is still charged).
             await billAiUsage(supabase, {
                 businessId: BUSINESS_ID, accountId: ACCOUNT_ID, runner: 'persona_pack_generator', runId: RUN_ID,
-                model: promptConfig?.model ?? OPENAI_MODEL,
+                model,
                 promptTokens: usage.prompt_tokens || 0,
                 cachedTokens: usage.prompt_tokens_details?.cached_tokens || 0,
                 completionTokens: usage.completion_tokens || 0,
@@ -1187,4 +1188,4 @@ for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]]) {
     process.on(signal, () => failAndExit(`terminated (${signal})`, code));
 }
 
-main().catch((e) => failAndExit(`Execution failed: ${e.message}`));
+main().catch((e) => failAndExit(`Execution failed: ${e.message}`));

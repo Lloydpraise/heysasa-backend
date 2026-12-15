@@ -4,7 +4,7 @@ Node module in `src/businessAi/`, mounted at `/assistant` in `src/index.js`. Fro
 
 ## Deploy
 1. Run `supabase/migrations/20261006000000_business_assistant.sql` on the VVStudios project (needs the billing v2 migration first).
-2. Deploy the backend (`pm2 restart`). Nothing new in `.env` is required. Optional: `BUSINESS_ASSISTANT_MODEL` (default `gpt-5-mini`), `BUSINESS_ASSISTANT_EFFORT` (default `low`).
+2. Deploy the backend (`pm2 restart`). Nothing new in `.env` is required. Optional: `BUSINESS_ASSISTANT_MODEL` (default `gpt-6-luna`; gpt-5-mini was shut down by OpenAI on 2026-12-11), `BUSINESS_ASSISTANT_EFFORT` (default `low`).
 3. If you front the API with nginx/Caddy, do not buffer `/assistant/chat` (it sets `X-Accel-Buffering: no`; Caddy needs nothing).
 
 ## How it works

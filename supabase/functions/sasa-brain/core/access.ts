@@ -22,7 +22,7 @@ export async function resolveUserAccess(
   const [owned, member, accounts] = await Promise.all([
     db.from('businesses').select('business_id').eq('business_id', businessId).eq('user_id', userId).maybeSingle(),
     db.from('business_users').select('id, role').eq('business_id', businessId).eq('user_id', userId).eq('status', 'active').maybeSingle(),
-    db.from('accounts').select('id, status').eq('business_id', businessId).neq('status', 'closed'),
+    db.from('accounts').select('id, status, is_primary').eq('business_id', businessId).neq('status', 'closed'),
   ]);
   for (const r of [owned, member, accounts]) if (r.error) return denied(500, 'Could not check access to this business.');
 
@@ -47,6 +47,12 @@ export async function resolveUserAccess(
   if (!businessAccounts.length) return role === 'member' ? denied(403, 'forbidden') : { ok: true, accountId: null, role };
   if (allowed.length === 1) return { ok: true, accountId: allowed[0], role };
   if (!allowed.length) return denied(403, 'forbidden');
+  // Several to choose from and none picked ("Business wide" in the dashboard): owners and admins test with the
+  // business's primary number instead of getting an error. Members with several numbers must still pick one.
+  if (role !== 'member') {
+    const primary = (accounts.data ?? []).find((a: { id: string; is_primary?: boolean }) => a.is_primary && allowed.includes(a.id));
+    if (primary) return { ok: true, accountId: primary.id, role };
+  }
   return denied(400, 'account_required');
 }
 

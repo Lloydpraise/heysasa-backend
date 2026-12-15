@@ -21,7 +21,7 @@ export class UserFacingError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
 
-export function createOrchestrator({ store, notes, embed, callModel, canAfford, billModel, agent = null, model = 'gpt-5-mini', effort = 'low', now = () => new Date(), log = () => {} }) {
+export function createOrchestrator({ store, notes, embed, callModel, canAfford, billModel, agent = null, model = 'gpt-6-luna', effort = 'low', now = () => new Date(), log = () => {} }) {
   const inFlight = new Set();
 
   return async function handleChat(input, emit = () => {}) {

@@ -34,7 +34,8 @@ export function readSettings(raw: Record<string, unknown> | null | undefined) {
     settleMs: clamp(s.settle_ms, 0, 15_000, 0),   // no waiting for a burst: the AI starts at once. A business can still ask for a wait with settle_ms.
     holdingAfterMs: clamp(s.holding_after_ms, 0, 60_000, 9_000),
     maxRounds: clamp(s.max_rounds, 2, 10, 6),
-    holdingModel: typeof s.holding_model === 'string' && s.holding_model ? s.holding_model : 'gpt-4.1-mini',
+    // gpt-4.1 / gpt-4o are being retired by OpenAI: an old saved holding_model falls back to gpt-6-luna.
+    holdingModel: typeof s.holding_model === 'string' && s.holding_model && !/^gpt-4/.test(s.holding_model) ? s.holding_model : 'gpt-6-luna',
   };
 }
 
@@ -218,7 +219,7 @@ export async function loadContext(db: any, input: TurnInput, cache?: ContextCach
   const [core, categories, chat] = await Promise.all([getCore(db, businessId, accountId, c), getCategories(db, businessId, accountId, c), loadVolatile(db, input)]);
 
   return {
-    business: { name: core.business.name || 'the business', currency: core.business.currency || null, model: core.business.chat_ai_model || 'gpt-5-mini' },
+    business: { name: core.business.name || 'the business', currency: core.business.currency || null, model: core.business.chat_ai_model || 'gpt-6-luna' },
     settings: readSettings(core.business.chat_ai_settings),
     ownerRules: [renderOwnerRules(core.business.chat_ai_settings), renderHandoffRules(readHandoffConfig(core.business.chat_ai_settings?.handoff))].filter(Boolean).join('\n\n'),
     knowledge: core.knowledge,

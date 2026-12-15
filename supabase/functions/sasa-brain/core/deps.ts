@@ -137,6 +137,8 @@ export function buildDeps(rt: RuntimeDeps, request: TurnInput): TurnDeps {
       const voice = typeof persona?.persona === 'string' ? persona.persona : persona?.persona ? JSON.stringify(persona.persona) : '';
       const res = await callModel({
         model: ctx.settings.holdingModel, store: false, max_output_tokens: 60,
+        // A reasoning model spends its token budget thinking first; with only 60 tokens the reply would come back empty.
+        ...(/^gpt-6/.test(ctx.settings.holdingModel) ? { reasoning: { effort: 'none' } } : {}),
         instructions: `${HOLDING_INSTRUCTIONS}${voice ? `\nVoice of the business: ${voice.slice(0, 500)}` : ''}`,
         input: [{ role: 'user', content: `Customer wrote: "${lastCustomerText.slice(0, 300)}"` }],
       });

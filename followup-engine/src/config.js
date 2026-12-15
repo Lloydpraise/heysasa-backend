@@ -11,7 +11,7 @@ export const PLATFORM_EVOLUTION_INSTANCE = process.env.PLATFORM_EVOLUTION_INSTAN
 export const EVOLUTION_WEBHOOK_URL = process.env.EVOLUTION_WEBHOOK_URL ?? ''
 
 export const OPENAI_KEY = process.env.OPENAI_API_KEY ?? process.env.OPENAI_KEY ?? ''
-export const OPENAI_MODEL = 'gpt-4.1-mini'
+export const OPENAI_MODEL = 'gpt-6-luna'
 export const CORS_ORIGINS = (process.env.FOLLOWUP_CORS_ORIGINS ?? process.env.CORS_ORIGINS ?? 'https://heysasa.co.ke,https://www.heysasa.co.ke,http://localhost:5173')
 	.split(',')
 	.map(origin => origin.trim().replace(/\/+$/, ''))
