@@ -63,8 +63,11 @@ router.get('/setup/status', async (req, res, next) => {
     try {
         const businessId = await resolveBusinessId(req, res);
         if (!businessId) return;
-        const accountId = setupAccount(req, res);
-        if (accountId === undefined) return;
+        // Reading is fine without a selected account: the "Business wide" view of a business with several numbers
+        // used to get 400 account_required here and Home showed "Something went wrong". With no account selected we
+        // show the most recently active setup of the business and business-wide counters. Starting a setup or
+        // saving answers still needs a specific account (setupAccount below).
+        const accountId = req.scope?.accountId ?? null;
         const setup = await deps.store.get(businessId, accountId);
         const [counts, run] = await Promise.all([
             countsFor(businessId, req.scope),
