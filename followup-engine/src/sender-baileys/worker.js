@@ -9,7 +9,7 @@ import { recordSuccessfulSend, recordFailedDispatch } from './postSend.js'
 import { ensureNumberOnWhatsApp, needsNumberLookup } from '../lib/numberCheck.js'
 import { checkSendBalance } from '../lib/billing.js'
 import { NON_CUSTOMER_TYPES } from '../lib/leadTypes.js'
-import { confirmInstanceAfterFailure, healDemotedSessions } from '../lib/instanceHealth.js'
+import { confirmInstanceAfterFailure, healDemotedSessions, reconcileConnectedSessions } from '../lib/instanceHealth.js'
 import { log } from '../lib/log.js'
 import { isBusinessAwake } from '../lib/timing.js'
 import { nextAwakeAt } from '../lib/wakeTimes.js'
@@ -471,6 +471,8 @@ export function invalidateSessionsCache() { sessionsCache = null }
 
 export async function processBaileysBatch() {
   await healDemotedSessions(supabase).catch(() => {})
+  // Every 10 minutes: rows that say 'connected' for a number Evolution no longer has (server move, lost webhook).
+  if (await reconcileConnectedSessions(supabase).catch(() => 0)) invalidateSessionsCache()
 
   // Paged: past 1,000 connected numbers a single read would silently leave the rest without a lane (never sending).
   // Cached for SESSIONS_TTL_MS: the sender wakes many times a minute with many numbers, and re-reading every connected

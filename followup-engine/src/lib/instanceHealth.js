@@ -73,6 +73,62 @@ export async function healDemotedSessions(supabase) {
   }
 }
 
+// Sweep for rows that say 'connected' while the number is really gone, without waiting for a send to fail.
+// This is what bit us after the December 2026 server move: Evolution was rebuilt empty, but whatsapp_sessions
+// (and through its trigger, accounts) still said 'connected', so the app showed live numbers that could not send.
+// Cheap: one connectionState call per connected number every RECONCILE_EVERY_MS. Careful, because the server's own
+// internet has dropped before and a blip must never disconnect numbers:
+//   - 'unknown' (Evolution unreachable, slow, wrong key) never changes anything.
+//   - 'missing' or 'close' only makes the number a suspect. It is asked again RECHECK_AFTER_MS (1 minute) later, once,
+//     and only if it is still 'missing'/'close' then is the row marked disconnected. Any other answer clears it.
+// The row goes to 'disconnected', which the whatsapp_sessions_sync_account trigger carries to accounts.status,
+// and the owner reconnects with a QR as usual. Returns the number of rows changed.
+const RECONCILE_EVERY_MS = 10 * 60_000
+const RECHECK_AFTER_MS = 60_000
+let lastReconcileAt = 0
+const suspects = new Map()     // instance -> { id, business_id, since }
+
+const looksGone = (state) => state === 'missing' || state === 'close'
+
+async function markDisconnected(supabase, row, state, now) {
+  const { data: updated, error } = await supabase.from('whatsapp_sessions')
+    .update({ status: 'disconnected', updated_at: new Date(now).toISOString() })
+    .eq('id', row.id).eq('status', 'connected').select('id')
+  if (error || !updated?.length) return false
+  demoted.delete(row.instance_name)
+  log('warn', 'connection', 'connection.session_reconciled',
+    `Evolution says ${row.instance_name} is ${state === 'missing' ? 'gone' : 'closed'} (checked twice, 1 minute apart); marked it disconnected so the owner reconnects`,
+    { business_id: row.business_id, details: { instance: row.instance_name, evolutionState: state } })
+  return true
+}
+
+export async function reconcileConnectedSessions(supabase, { now = Date.now(), readState = readInstanceState } = {}) {
+  let changed = 0
+
+  // 1. Second look at suspects whose minute is up.
+  for (const [instance, s] of [...suspects]) {
+    if (now - s.since < RECHECK_AFTER_MS) continue
+    suspects.delete(instance)
+    const state = await readState(instance)
+    lastCheck.set(instance, { at: now, state })
+    if (looksGone(state) && await markDisconnected(supabase, { id: s.id, business_id: s.business_id, instance_name: instance }, state, now)) changed += 1
+  }
+
+  // 2. The 10-minute sweep: anything that looks gone becomes a suspect, nothing is changed yet.
+  if (now - lastReconcileAt < RECONCILE_EVERY_MS) return changed
+  lastReconcileAt = now
+  const { data: rows, error } = await supabase.from('whatsapp_sessions')
+    .select('id, business_id, instance_name').eq('status', 'connected').limit(1000)
+  if (error || !rows?.length) return changed
+  for (const row of rows) {
+    if (!row.instance_name || suspects.has(row.instance_name)) continue
+    const state = await readState(row.instance_name)
+    lastCheck.set(row.instance_name, { at: now, state })
+    if (looksGone(state)) suspects.set(row.instance_name, { id: row.id, business_id: row.business_id, since: now })
+  }
+  return changed
+}
+
 export function _resetInstanceHealthForTests() {
-  lastCheck.clear(); demoted.clear()
+  lastCheck.clear(); demoted.clear(); suspects.clear(); lastReconcileAt = 0
 }
