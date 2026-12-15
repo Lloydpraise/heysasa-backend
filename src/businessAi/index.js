@@ -33,7 +33,7 @@ export function createAssistantRouterForApp() {
     store, notes, embed, agent, callModel: makeStreamingModel({ apiKey }),
     canAfford: (businessId, accountId) => canAffordAssistant(supabase, businessId, accountId),
     billModel: (args) => billModelUsage(supabase, args),
-    model: process.env.BUSINESS_ASSISTANT_MODEL || 'gpt-5-mini',
+    model: process.env.BUSINESS_ASSISTANT_MODEL || 'gpt-6-luna',
     effort: process.env.BUSINESS_ASSISTANT_EFFORT || 'low',
     log,
   });

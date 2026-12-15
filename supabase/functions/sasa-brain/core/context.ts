@@ -218,7 +218,7 @@ export async function loadContext(db: any, input: TurnInput, cache?: ContextCach
   const [core, categories, chat] = await Promise.all([getCore(db, businessId, accountId, c), getCategories(db, businessId, accountId, c), loadVolatile(db, input)]);
 
   return {
-    business: { name: core.business.name || 'the business', currency: core.business.currency || null, model: core.business.chat_ai_model || 'gpt-5-mini' },
+    business: { name: core.business.name || 'the business', currency: core.business.currency || null, model: core.business.chat_ai_model || 'gpt-6-luna' },
     settings: readSettings(core.business.chat_ai_settings),
     ownerRules: [renderOwnerRules(core.business.chat_ai_settings), renderHandoffRules(readHandoffConfig(core.business.chat_ai_settings?.handoff))].filter(Boolean).join('\n\n'),
     knowledge: core.knowledge,

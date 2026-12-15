@@ -60,6 +60,7 @@ export type TurnDeps = {
 
 // Estimates only, in US dollars per million tokens. Edit when prices change; unknown models are left blank.
 const PRICES: Record<string, { input: number; cached: number; output: number }> = {
+  'gpt-6-luna': { input: 0.10, cached: 0.01, output: 0.50 },
   'gpt-5-mini': { input: 0.25, cached: 0.025, output: 2.0 },
 };
 const MAX_RERUNS = 2;
